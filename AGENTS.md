@@ -15,13 +15,9 @@ cargo run                          # debug build keeps a console for log output
 cargo build --release              # -> target/release/yascreenclipper.exe
 ```
 
-CI runs on Windows only. The `headless-sim` feature remains available for local non-Windows builds or for exercising the platform stubs on Windows; append it to **every** command, including single-test runs, when using it. The feature forces the synthetic capture backend and platform stubs.
+The crate only builds for Windows; CI runs there. From another OS, `cargo check --target x86_64-pc-windows-msvc` type-checks it (see `README.md`), but tests need Windows.
 
-```bash
-cargo test --features headless-sim some_test_name
-```
-
-Single test on Windows: `cargo test some_test_name`.
+Single test: `cargo test some_test_name`.
 
 Prerequisites: Rust **1.98+** (the GPUI stack uses `Option::map_or_default`), Visual Studio C++ build tools + Windows SDK. Release builds need `fxc.exe` (HLSL); gpui finds it via the SDK registry, or set `GPUI_FXC_PATH`.
 
@@ -38,7 +34,7 @@ cargo packager --release
 - `src/ui/deck.rs` is the single root view; `capture_card`, `library`, `settings`, `theme`, `thumbs` are its components. There is one window.
 - `src/state.rs` (`AppState`) replaces the old Tauri commands. Its methods are synchronous and potentially blocking. **Never call them from the render path** — use `cx.background_spawn(...)` and land back with `this.update(...)` + `cx.notify()`, as `src/runtime/*` does.
 - `src/runtime/*` holds background loops (4 Hz stats, 2 s foreground poll, ECO, tray/hotkey events). `src/policy/*` is pure, unit-tested UI/session logic (ported from the old Vitest suites).
-- Platform cfg convention, used throughout: real code under `#[cfg(all(windows, not(feature = "headless-sim")))]`, stubs under `#[cfg(any(not(windows), feature = "headless-sim"))]`. Preserve this in new platform code.
+- Windows is the only target: platform code calls Win32 directly, with no non-Windows stubs. Don't add them.
 
 ## Gotchas
 
@@ -56,6 +52,6 @@ cargo packager --release
 
 ## References
 
-- `README.md` — build/packaging and the optional headless-sim workflow.
+- `README.md` — build/packaging and the cross-check from a non-Windows host.
 - `CHANGELOG.md` — Tauri→GPUI migration, remaining deferred features.
 - `.github/workflows/ci.yml`, `release.yml` — exact gates and release/version rules.

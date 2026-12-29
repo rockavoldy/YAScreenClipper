@@ -18,7 +18,7 @@ IPC layer are gone.
 
 ### Changed
 
-- **Native UI (gpui-kit 0.9 / gpui-pre 0.3.11).** One window, one Rust view tree.
+- **Native UI (gpui-kit 1.2 / gpui 0.3).** One window, one Rust view tree.
   No WebView2 runtime, no Node build step, no IPC bridge. The release artifact
   is a single `yascreenclipper.exe` plus the usual NSIS/MSI installers.
 - **Neutral, barebones UI.** The neon cyan/magenta/lime palette and the brand
@@ -45,6 +45,9 @@ IPC layer are gone.
   as a Windows resource, so the `.exe`, the Start-menu shortcut and the installed
   application show the YAScreenClipper icon instead of the generic Windows one. The
   NSIS installer carries the same icon.
+- **New app icon.** A record button with a clipped progress ring replaces the
+  neon play triangle in the executable, tray and installers. The source artwork
+  is `icons/app_icon.jpeg`; the PNG, ICO and ICNS files next to it are generated from it.
 
 ### Fixed
 
@@ -150,6 +153,8 @@ code are retained so a later plan can restore them without a migration.
   `cargo test` and `cargo packager` now run from the root and the icon set
   lives in `icons/`.
 - Dependencies: `tauri`, all `tauri-plugin-*`, `tokio`.
+- The `headless-sim` feature, its synthetic capture backend and the non-Windows
+  platform stubs. The crate now builds for Windows only.
 
 ### Fixed along the way
 

@@ -95,7 +95,6 @@ impl GamepadButton {
     }
 
     /// Maps gilrs' semantic layout onto our stable numbering.
-    #[cfg(all(windows, not(feature = "headless-sim")))]
     pub fn from_gilrs(button: gilrs::Button) -> Option<Self> {
         use gilrs::Button as G;
         let index = match button {
@@ -135,7 +134,6 @@ impl fmt::Display for GamepadButton {
 /// Starts the backend thread and returns the receiving end of its button
 /// stream. The thread owns `Gilrs` for the lifetime of the process; when the
 /// receiver is dropped (app exit) the next send fails and the thread returns.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn listen() -> std::sync::mpsc::Receiver<GamepadButton> {
     use std::time::Duration;
 
@@ -172,14 +170,6 @@ pub fn listen() -> std::sync::mpsc::Receiver<GamepadButton> {
     if let Err(e) = spawned {
         log::warn!("[yascreenclipper] could not start the gamepad listener: {e}");
     }
-    rx
-}
-
-/// Off-Windows / headless there is no gamepad backend. The receiver is
-/// disconnected, which the drain loop treats as "nothing to do".
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn listen() -> std::sync::mpsc::Receiver<GamepadButton> {
-    let (_tx, rx) = std::sync::mpsc::channel();
     rx
 }
 
@@ -239,7 +229,6 @@ mod tests {
         assert_eq!(GamepadButton(9).to_string(), "Button 9");
     }
 
-    #[cfg(all(windows, not(feature = "headless-sim")))]
     #[test]
     fn gilrs_layout_maps_to_the_stable_numbers() {
         use gilrs::Button as G;

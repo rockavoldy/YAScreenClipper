@@ -61,7 +61,6 @@ pub enum UpdateCheck {
 }
 
 /// Fetches and compares. Blocking: call from `background_spawn`.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn check(current: &str) -> Result<UpdateCheck, String> {
     let body = http_get(LATEST_JSON)?;
     let remote =
@@ -73,13 +72,6 @@ pub fn check(current: &str) -> Result<UpdateCheck, String> {
     })
 }
 
-/// Off-Windows / headless: there is no WinHTTP stack to lean on, and the check
-/// is cosmetic. Report it as unsupported rather than pretending to be current.
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn check(_current: &str) -> Result<UpdateCheck, String> {
-    Err("update checks require Windows".to_string())
-}
-
 /// Opens the Releases page in the default browser.
 pub fn open_releases_page() -> Result<(), String> {
     crate::platform::win32::shell_open(std::path::Path::new(RELEASES_PAGE), false)
@@ -88,7 +80,6 @@ pub fn open_releases_page() -> Result<(), String> {
 /// Minimal HTTPS GET via WinHTTP. Follows redirects (GitHub's download URL
 /// redirects to a CDN), caps the body at 64 KiB — the manifest is a few hundred
 /// bytes and anything larger is not the manifest.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 fn http_get(url: &str) -> Result<String, String> {
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_STATUS_CODE,

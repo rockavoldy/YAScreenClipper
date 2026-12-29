@@ -19,7 +19,6 @@ pub struct ForegroundGame {
 /// Best-effort. Returns `None` only when nothing can be focused (lock screen,
 /// UAC secure desktop) or the query genuinely fails — never as the normal
 /// answer for a running game, see [`exe_name_for_pid`].
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn get_foreground_game() -> Option<ForegroundGame> {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
     let exe = foreground_exe()?;
@@ -39,7 +38,6 @@ pub fn get_foreground_game() -> Option<ForegroundGame> {
 /// hung app ignores it), so it is safe to call from the main thread — the
 /// privacy gate in `update_settings` and the startup path use it for exactly
 /// that reason.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn foreground_exe() -> Option<String> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
@@ -66,7 +64,6 @@ pub fn foreground_exe() -> Option<String> {
 /// YAScreenClipper — the classic reason a game was never detected (and, before the
 /// privacy-mode fix, why the deck showed "no game focused" mid-match). Falls
 /// back to `OpenProcess` + `QueryFullProcessImageNameW` if the snapshot fails.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 fn exe_name_for_pid(pid: u32) -> Option<String> {
     unsafe {
         use windows::Win32::Foundation::CloseHandle;
@@ -130,16 +127,4 @@ fn exe_name_for_pid(pid: u32) -> Option<String> {
             Some(exe)
         }
     }
-}
-
-/// Headless-sim / non-Windows builds have no focus to inspect; the bridge's
-/// browser fallback simulates a game cycling in the foreground instead.
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn get_foreground_game() -> Option<ForegroundGame> {
-    None
-}
-
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn foreground_exe() -> Option<String> {
-    None
 }

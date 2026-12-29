@@ -744,9 +744,6 @@ impl Focusable for Deck {
 }
 
 impl Render for Deck {
-    // `window` is only read on the Windows path (HWND capture); the attribute
-    // keeps the stub build warning-free without a second `cfg` fork of render.
-    #[cfg_attr(any(not(windows), feature = "headless-sim"), allow(unused_variables))]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Capture the HWND on the first frame. GPUI has no `set_always_on_top`,
         // no hide/show and no `set_position`, so `platform::win32` needs the raw
@@ -756,20 +753,11 @@ impl Render for Deck {
             self.window_handle = Some(window.window_handle());
         }
         if self.hwnd == 0 {
-            #[cfg(all(windows, not(feature = "headless-sim")))]
-            {
-                use raw_window_handle::HasWindowHandle as _;
-                if let Ok(handle) = window.window_handle() {
-                    if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
-                        self.hwnd = win32.hwnd.get();
-                    }
+            use raw_window_handle::HasWindowHandle as _;
+            if let Ok(handle) = window.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.hwnd = win32.hwnd.get();
                 }
-            }
-            #[cfg(any(not(windows), feature = "headless-sim"))]
-            {
-                // Sentinel: there is no HWND to find, and retrying every frame
-                // would just burn cycles.
-                self.hwnd = 1;
             }
         }
 
@@ -930,5 +918,3 @@ impl Deck {
             )
     }
 }
-
-

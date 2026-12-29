@@ -10,7 +10,6 @@
 //! accumulating a second one.
 
 /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-#[cfg(all(windows, not(feature = "headless-sim")))]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Registry value name. This is the *value*, not the key path, and it is
@@ -25,7 +24,6 @@ pub fn launch_command(exe: &std::path::Path) -> String {
 }
 
 /// Reads the current Run entry, if any.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn current() -> Option<String> {
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -83,13 +81,7 @@ pub fn current() -> Option<String> {
     }
 }
 
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn current() -> Option<String> {
-    None
-}
-
 /// Writes or removes the Run entry. `Some(path)` enables, `None` disables.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn set(exe: Option<&std::path::Path>) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
@@ -150,18 +142,6 @@ pub fn set(exe: Option<&std::path::Path>) -> Result<(), String> {
     }
 }
 
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn set(exe: Option<&std::path::Path>) -> Result<(), String> {
-    log::info!(
-        "[yascreenclipper] (stub) autostart {}",
-        match exe {
-            Some(p) => format!("enabled -> {}", p.display()),
-            None => "disabled".to_string(),
-        }
-    );
-    Ok(())
-}
-
 /// Brings the Run key in line with the persisted setting. Called once at
 /// startup (and after every change to `launch_at_startup`). Errors are logged,
 /// never fatal: a locked registry must not stop the app from running.
@@ -183,7 +163,6 @@ pub fn reconcile(enabled: bool) {
     }
 }
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -199,12 +178,5 @@ mod tests {
             launch_command(exe),
             "\"C:\\Program Files\\YAScreenClipper\\yascreenclipper.exe\""
         );
-    }
-
-    #[test]
-    fn stub_reconcile_is_a_no_op() {
-        // Must never panic off-Windows; the app calls it unconditionally.
-        reconcile(true);
-        reconcile(false);
     }
 }

@@ -127,20 +127,6 @@ there is nothing to bundle and nothing to download.
 Release profile settings (`opt-level = "s"`, `lto`, `panic = "abort"`,
 `strip`) are what keep it a single ~6 MB executable — keep them.
 
-### Developing on macOS / Linux
-
-The capture engine has a synthetic backend, and every platform module degrades to
-a stub, so the whole app builds and its policy tests run on a non-Windows
-machine:
-
-```bash
-cargo check --features headless-sim
-cargo test  --features headless-sim
-```
-
-That path exercises the UI, the settings model and all policy tests, but not
-DXGI, Media Foundation, WASAPI, the tray icon or the global hotkeys.
-
 ### Windows cross-check from a non-Windows host
 
 `cargo check --target x86_64-pc-windows-msvc` type-checks the real Windows code

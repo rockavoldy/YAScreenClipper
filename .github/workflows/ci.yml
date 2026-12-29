@@ -9,7 +9,7 @@ name: CI
 #
 # Windows is the only shipping target, so Windows is the only CI target: the
 # real DXGI / Media Foundation / WASAPI engine compiles here, and the GPUI
-# Windows backend (plus the HLSL shader compilation in gpui-pre-windows' build
+# Windows backend (plus the HLSL shader compilation in gpui_renderer_d3d11's build
 # script) is exercised.
 
 on:

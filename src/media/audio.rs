@@ -47,7 +47,6 @@ pub fn aac_decoder_config() -> Vec<u8> {
 /// back to the mix format (44.1 kHz USB gear, loopback on strict drivers).
 /// The preferred path is still engine-side conversion; this keeps clips
 /// correct everywhere else. Input and output are both interleaved stereo.
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 struct LinearResampler {
     /// Input frames per output frame.
     step: f64,
@@ -57,7 +56,6 @@ struct LinearResampler {
     have_prev: bool,
 }
 
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 impl LinearResampler {
     fn new(input_rate: u32) -> Self {
         Self {
@@ -106,23 +104,19 @@ impl LinearResampler {
 
 /// The fixed −3 dB pad applied per source when loopback and microphone are
 /// mixed together, so their sum cannot clip.
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 const MIX_PAD: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// Largest mic backlog kept, in interleaved samples (200 ms). The render and
 /// microphone endpoints have independent clocks; if the mic runs slightly fast
 /// its queue must be trimmed somewhere instead of growing for the session.
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 const MAX_MIC_BACKLOG: usize = SAMPLE_RATE as usize * CHANNELS as usize / 5;
 
 /// How many consecutive 8 ms polls may have no loopback packet before the
 /// microphone is allowed to drive the timeline on its own (~256 ms).
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 const MAX_IDLE_LOOPBACK_POLLS: u32 = 32;
 
 /// Appends one poll's captured samples to a per-source queue, applying the live
 /// gain and the fixed mix pad exactly once.
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 fn push_source(queue: &mut Vec<f32>, batch: &[f32], gain: f32, pad: f32) {
     let scale = gain * pad;
     queue.extend(batch.iter().map(|s| (*s * scale).clamp(-1.0, 1.0)));
@@ -136,7 +130,6 @@ fn push_source(queue: &mut Vec<f32>, batch: &[f32], gain: f32, pad: f32) {
 /// in that case inserted ~180 samples of digital silence into the game audio
 /// several times a second — heard as continuous crackle whenever the
 /// microphone was enabled.
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 fn mix_into_loopback(pending: &mut Vec<f32>, loopback: &mut Vec<f32>, mic: &mut Vec<f32>) {
     let take = loopback.len();
     if take == 0 {
@@ -157,7 +150,6 @@ fn mix_into_loopback(pending: &mut Vec<f32>, loopback: &mut Vec<f32>, mic: &mut 
 
 /// Drops the oldest mic samples when its clock outruns the loopback clock, so
 /// a long session cannot accumulate an ever-growing mic delay.
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 fn bound_mic_backlog(mic: &mut Vec<f32>) {
     if mic.len() <= MAX_MIC_BACKLOG {
         return;
@@ -173,7 +165,6 @@ fn bound_mic_backlog(mic: &mut Vec<f32>) {
 /// Decodes packed little-endian 24-bit PCM to floats. Reaches the `else`
 /// branch of the WASAPI decoder on 24-bit mix formats (common on USB DACs,
 /// AVRs and TVs); before this the encoder received digital silence.
-#[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
 fn pcm24_to_f32(bytes: &[u8], out: &mut Vec<f32>) {
     out.reserve(bytes.len() / 3);
     for s in bytes.as_chunks::<3>().0 {
@@ -238,7 +229,6 @@ impl AudioCapture {
 // Windows implementation
 // ---------------------------------------------------------------------------
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 mod imp {
     use super::*;
     use windows::Win32::Media::Audio::*;
@@ -940,44 +930,6 @@ mod imp {
             }
             let _ = MFShutdown();
             CoUninitialize();
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Non-Windows stub
-// ---------------------------------------------------------------------------
-
-#[cfg(any(not(windows), feature = "headless-sim"))]
-mod imp {
-    use super::*;
-
-    pub(super) fn run(
-        _system: bool,
-        _mic: bool,
-        _game_gain: Arc<AtomicU32>,
-        _mic_gain: Arc<AtomicU32>,
-        stop: Arc<AtomicBool>,
-        ring: Arc<Mutex<RollingRingBuffer>>,
-        generation: Arc<AtomicU32>,
-        _status: Arc<Mutex<Option<String>>>,
-        _qpc_origin: i64,
-        _qpc_freq: i64,
-    ) {
-        // 21.3 ms AAC frames of silence keep the muxer path exercised.
-        let frame_hns = 1024 * HNS_PER_SECOND / SAMPLE_RATE as i64;
-        let mut pts = 0i64;
-        while !stop.load(Ordering::Acquire) {
-            ring.lock().push(EncodedPacket {
-                track: TrackKind::Audio,
-                data: Arc::from(vec![0u8; 384].into_boxed_slice()),
-                pts_hns: pts,
-                duration_hns: frame_hns,
-                keyframe: true,
-                generation: generation.load(Ordering::Acquire),
-            });
-            pts += frame_hns;
-            std::thread::sleep(std::time::Duration::from_millis(21));
         }
     }
 }

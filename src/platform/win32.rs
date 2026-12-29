@@ -34,7 +34,6 @@ pub fn defer(cx: &App, f: impl FnOnce() + 'static) {
 
 /// Applies (or clears) `HWND_TOPMOST`. `SetWindowPos` is used instead of
 /// `SetWindowLong` so the change also restacks the window immediately.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn set_topmost(hwnd: isize, topmost: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
@@ -56,13 +55,9 @@ pub fn set_topmost(hwnd: isize, topmost: bool) {
     }
 }
 
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn set_topmost(_hwnd: isize, _topmost: bool) {}
-
 /// `ShowWindow(SW_HIDE)` / `ShowWindow(SW_SHOW)`. Hiding rather than destroying
 /// is what keeps the capture engine and the tray icon alive when the user
 /// "closes" the deck with `minimize_to_tray` on.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn set_visible(hwnd: isize, visible: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
     if hwnd == 0 {
@@ -73,13 +68,9 @@ pub fn set_visible(hwnd: isize, visible: bool) {
     }
 }
 
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn set_visible(_hwnd: isize, _visible: bool) {}
-
 /// Brings the deck to the front after a tray click or a "safe to raise" save.
 /// Callers must gate this on [`crate::state::safe_to_raise`]: activating the
 /// window while an exclusive-fullscreen game has focus minimises the game.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn activate(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
     if hwnd == 0 {
@@ -92,15 +83,11 @@ pub fn activate(hwnd: isize) {
     }
 }
 
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn activate(_hwnd: isize) {}
-
 /// Marks a window as excluded from *every* capture path: DXGI Desktop
 /// Duplication (what the engine records with), Windows Graphics Capture,
 /// `PrintWindow`, `BitBlt`. Phase 1 has no HUD, so nothing calls this yet — it
 /// stays because the deferred HUD is its only caller and the engine would
 /// otherwise record its own overlay.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn set_capture_excluded(hwnd: isize, excluded: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
@@ -120,13 +107,9 @@ pub fn set_capture_excluded(hwnd: isize, excluded: bool) {
     }
 }
 
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn set_capture_excluded(_hwnd: isize, _excluded: bool) {}
-
 /// Opens a path in its default application, or reveals it in Explorer when
 /// `reveal` is set. Shelling out through `ShellExecuteW` keeps this
 /// dependency-free; `rfd`/`opener` would add a whole tree for one verb.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -182,21 +165,10 @@ pub fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), String> {
-    log::info!(
-        "[yascreenclipper] (stub) {} {}",
-        if reveal { "reveal" } else { "open" },
-        path.display()
-    );
-    Ok(())
-}
-
 /// Puts one or more files on the clipboard as a `CF_HDROP` file drop — the
 /// shape Discord / Explorer / Slack / Teams paste handlers expect for a video.
 /// Multi-file is the same payload with more NUL-terminated entries and one
 /// extra NUL at the end.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::HANDLE;
@@ -261,21 +233,6 @@ pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> Result<(), Strin
         CloseClipboard();
         result
     }
-}
-
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> Result<(), String> {
-    if paths.is_empty() {
-        return Err("nothing to copy".into());
-    }
-    for p in paths {
-        if !p.exists() {
-            return Err(format!("clip not found: {}", p.display()));
-        }
-    }
-    let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-    log::info!("[yascreenclipper] (stub) copied to clipboard: {}", names.join(", "));
-    Ok(())
 }
 
 #[cfg(test)]

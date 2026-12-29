@@ -13,12 +13,13 @@
 //! Everything that can fail is logged and the app keeps going. A missing tray
 //! icon or a hotkey owned by another app must not stop the deck from opening.
 
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use gpui_kit::*;
 
 use crate::platform::hotkeys::Registered;
-use crate::platform::tray::{self, Tray};
+use crate::platform::tray::{self, Tray, TrayAction};
 use crate::state::AppState;
 use crate::ui::deck::Deck;
 
@@ -108,101 +109,126 @@ pub fn run() {
             ..Default::default()
         };
 
-        let (window_handle, deck) = match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| Deck::new(window, cx, Arc::clone(&state_for_ui), Arc::clone(&hotkeys)))
-        }) {
-            Ok(opened) => opened,
-            Err(e) => {
-                log::error!("[yascreenclipper] could not open the deck: {e}");
-                return;
-            }
-        };
-
-        // `always_on_top` is applied once the HWND exists (next frame). The
-        // render method captures the handle; this task waits for it.
-        if state.settings_snapshot().always_on_top {
-            let weak = deck.downgrade();
-            cx.spawn(async move |cx| {
-                // One frame is enough for `render` to capture the HWND.
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(120))
-                    .await;
-                weak.update(cx, |deck, _cx| deck.hwnd)
-                    .map(|hwnd| {
-                        cx.update(|cx| {
-                            crate::platform::win32::defer(cx, move || {
-                                crate::platform::win32::set_topmost(hwnd, true)
-                            })
-                        });
-                    })
-                    .ok();
-            })
-            .detach();
-        }
-
-        // Close means hide when `minimize_to_tray` is on; the deck's titlebar
-        // button does the same, and `on_window_should_close` covers the OS path
-        // (Alt+F4, taskbar close).
-        let settings_for_close = Arc::clone(&state_for_ui);
-        window_handle
-            .update(cx, |_, window, cx| {
-                let state = Arc::clone(&settings_for_close);
-                window.on_window_should_close(cx, move |window, cx| {
-                    if state.settings_snapshot().minimize_to_tray {
-                        // Returning `false` vetoes the close; the window is
-                        // hidden instead and the engine keeps running.
-                        if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
-                        {
-                            if let raw_window_handle::RawWindowHandle::Win32(win32) =
-                                handle.as_raw()
-                            {
-                                // `ShowWindow` dispatches messages, so it must
-                                // not run while the App is borrowed inside this
-                                // close handler.
-                                let hwnd = win32.hwnd.get();
-                                crate::platform::win32::defer(cx, move || {
-                                    crate::platform::win32::set_visible(hwnd, false)
-                                });
-                            }
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                });
-            })
-            .ok();
-
-        // ------------------------------------------------------------------
-        // Runtime loops
-        // ------------------------------------------------------------------
-        let weak = deck.downgrade();
-        crate::runtime::stats::start(weak.clone(), Arc::clone(&state_for_ui), cx);
-        crate::runtime::foreground::start(weak.clone(), Arc::clone(&state_for_ui), cx);
-        crate::runtime::eco::start(weak.clone(), Arc::clone(&state_for_ui), cx);
-        crate::runtime::tray::spawn_hotkeys(weak.clone(), Arc::clone(&hotkeys), cx);
-        crate::runtime::gamepad::start(weak.clone(), cx);
-        crate::runtime::tray::spawn_tray(weak.clone(), tray_actions, cx);
-
-        // Park the icon (when one was created) in the global so it is not
-        // dropped: dropping `TrayIcon` removes it from the notification area.
-        cx.global_mut::<Globals>().tray = tray;
-
-        // Shut the encoder down on *every* exit path, not just the Quit button:
-        // the OS close button, Alt+F4 and the tray's Quit all end here. This
-        // replaces Tauri's `RunEvent::ExitRequested` handler.
-        let state_for_quit = Arc::clone(&state_for_ui);
-        cx.on_app_quit(move |_cx| {
-            state_for_quit.quit();
-            async {}
+        // The window opens asynchronously: the builder must own what it uses, and
+        // everything that needs the deck waits for the task in `on_deck_opened`.
+        let state_for_deck = Arc::clone(&state_for_ui);
+        let hotkeys_for_deck = Arc::clone(&hotkeys);
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| Deck::new(window, cx, state_for_deck, hotkeys_for_deck))
+        });
+        cx.spawn(async move |cx| match opening.await {
+            Ok((window_handle, deck)) => cx.update(|cx| {
+                on_deck_opened(
+                    window_handle,
+                    deck,
+                    state_for_ui,
+                    hotkeys,
+                    tray,
+                    tray_actions,
+                    cx,
+                )
+            }),
+            Err(e) => log::error!("[yascreenclipper] could not open the deck: {e}"),
         })
         .detach();
-
-        // ------------------------------------------------------------------
-        // Launch behaviour
-        // ------------------------------------------------------------------
-        launch_tasks(Arc::clone(&state_for_ui), deck.downgrade(), cx);
     });
+}
+
+/// Everything that needs the open window: always-on-top, the close handler, the
+/// runtime loops and the launch tasks.
+fn on_deck_opened(
+    window_handle: AnyWindowHandle,
+    deck: Entity<Deck>,
+    state: Arc<AppState>,
+    hotkeys: Arc<parking_lot::Mutex<Registered>>,
+    tray: Option<Tray>,
+    tray_actions: Receiver<TrayAction>,
+    cx: &mut App,
+) {
+    // `always_on_top` is applied once the HWND exists (next frame). The
+    // render method captures the handle; this task waits for it.
+    if state.settings_snapshot().always_on_top {
+        let weak = deck.downgrade();
+        cx.spawn(async move |cx| {
+            // One frame is enough for `render` to capture the HWND.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            weak.update(cx, |deck, _cx| deck.hwnd)
+                .map(|hwnd| {
+                    cx.update(|cx| {
+                        crate::platform::win32::defer(cx, move || {
+                            crate::platform::win32::set_topmost(hwnd, true)
+                        })
+                    });
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    // Close means hide when `minimize_to_tray` is on; the deck's titlebar
+    // button does the same, and `on_window_should_close` covers the OS path
+    // (Alt+F4, taskbar close).
+    let settings_for_close = Arc::clone(&state);
+    window_handle
+        .update(cx, |_, window, cx| {
+            let state = Arc::clone(&settings_for_close);
+            window.on_window_should_close(cx, move |window, cx| {
+                if state.settings_snapshot().minimize_to_tray {
+                    // Returning `false` vetoes the close; the window is
+                    // hidden instead and the engine keeps running.
+                    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
+                    {
+                        if let raw_window_handle::RawWindowHandle::Win32(win32) =
+                            handle.as_raw()
+                        {
+                            // `ShowWindow` dispatches messages, so it must
+                            // not run while the App is borrowed inside this
+                            // close handler.
+                            let hwnd = win32.hwnd.get();
+                            crate::platform::win32::defer(cx, move || {
+                                crate::platform::win32::set_visible(hwnd, false)
+                            });
+                        }
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        })
+        .ok();
+
+    // ------------------------------------------------------------------
+    // Runtime loops
+    // ------------------------------------------------------------------
+    let weak = deck.downgrade();
+    crate::runtime::stats::start(weak.clone(), Arc::clone(&state), cx);
+    crate::runtime::foreground::start(weak.clone(), Arc::clone(&state), cx);
+    crate::runtime::eco::start(weak.clone(), Arc::clone(&state), cx);
+    crate::runtime::tray::spawn_hotkeys(weak.clone(), Arc::clone(&hotkeys), cx);
+    crate::runtime::gamepad::start(weak.clone(), cx);
+    crate::runtime::tray::spawn_tray(weak.clone(), tray_actions, cx);
+
+    // Park the icon (when one was created) in the global so it is not
+    // dropped: dropping `TrayIcon` removes it from the notification area.
+    cx.global_mut::<Globals>().tray = tray;
+
+    // Shut the encoder down on *every* exit path, not just the Quit button:
+    // the OS close button, Alt+F4 and the tray's Quit all end here. This
+    // replaces Tauri's `RunEvent::ExitRequested` handler.
+    let state_for_quit = Arc::clone(&state);
+    cx.on_app_quit(move |_cx| {
+        state_for_quit.quit();
+        async {}
+    })
+    .detach();
+
+    // ------------------------------------------------------------------
+    // Launch behaviour
+    // ------------------------------------------------------------------
+    launch_tasks(Arc::clone(&state), deck.downgrade(), cx);
 }
 
 /// Arm the buffer at launch and prune old clips, both off the UI thread.

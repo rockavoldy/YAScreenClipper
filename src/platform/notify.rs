@@ -31,7 +31,6 @@ pub const APP_ID: &str = "dev.akmd.yascreenclipper";
 pub fn init(cx: &App) {
     // Kept so any gpui-owned notification path stays correctly attributed.
     cx.set_app_identity(APP_ID, "YAScreenClipper");
-    #[cfg(all(windows, not(feature = "headless-sim")))]
     register_aumid();
 }
 
@@ -44,29 +43,20 @@ pub fn show(tag: &str, title: &str, body: &str) {
     let title = title.to_string();
     let body = body.to_string();
 
-    #[cfg(all(windows, not(feature = "headless-sim")))]
-    {
-        let spawned = std::thread::Builder::new()
-            .name("yascreenclipper-toast".into())
-            .spawn(move || {
-                if let Err(e) = show_blocking(&tag, &title, &body) {
-                    log::warn!("[yascreenclipper] toast failed: {e}");
-                }
-            });
-        if let Err(e) = spawned {
-            log::warn!("[yascreenclipper] could not spawn toast thread: {e}");
-        }
-    }
-    #[cfg(any(not(windows), feature = "headless-sim"))]
-    {
-        log::info!("[yascreenclipper] (stub) toast {title}: {body}");
-        let _ = tag;
+    let spawned = std::thread::Builder::new()
+        .name("yascreenclipper-toast".into())
+        .spawn(move || {
+            if let Err(e) = show_blocking(&tag, &title, &body) {
+                log::warn!("[yascreenclipper] toast failed: {e}");
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("[yascreenclipper] could not spawn toast thread: {e}");
     }
 }
 
 /// The toast body shared by every caller. Kept separate so the XML can be
-/// exercised on non-Windows CI.
-#[cfg_attr(not(all(windows, not(feature = "headless-sim"))), allow(dead_code))]
+/// exercised without raising a toast.
 fn toast_xml(title: &str, body: &str) -> String {
     // The text is user/OS-derived (clip file names, error strings), so escape
     // anything that would break the XML document.
@@ -86,7 +76,6 @@ fn toast_xml(title: &str, body: &str) -> String {
     )
 }
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 fn show_blocking(tag: &str, title: &str, body: &str) -> windows::core::Result<()> {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
@@ -116,7 +105,6 @@ fn show_blocking(tag: &str, title: &str, body: &str) -> windows::core::Result<()
 /// `yascreenclipper.exe` can raise toasts. gpui used to do this lazily on its first
 /// toast; since this module owns the notification path now, it owns the
 /// registration too.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 fn register_aumid() {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{

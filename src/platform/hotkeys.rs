@@ -303,7 +303,6 @@ pub trait Registrar {
     fn unregister(&self, key: HotKey) -> Result<(), String>;
 }
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 impl Registrar for global_hotkey::GlobalHotKeyManager {
     fn register(&self, key: HotKey) -> Result<(), String> {
         global_hotkey::GlobalHotKeyManager::register(self, key).map_err(|e| e.to_string())
@@ -378,7 +377,6 @@ pub fn swap_binding(registrar: &dyn Registrar, old: Binding, new: Binding) -> Re
     Ok(())
 }
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 /// The live bindings.
 ///
 /// Owns the OS registrations for exactly as long as the app runs and keeps the
@@ -392,7 +390,6 @@ pub struct Registered {
     toggle: Binding,
 }
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 impl Registered {
     /// Registers both stored accelerators with the OS.
     ///
@@ -477,67 +474,6 @@ impl Registered {
     }
 
     /// Which action a gamepad button maps to, if any.
-    pub fn intent_for_button(&self, button: GamepadButton) -> Option<crate::ui::deck::Intent> {
-        use crate::ui::deck::{HotkeyAction, Intent};
-        if self.save == Binding::Gamepad(button) {
-            Some(Intent::Hotkey(HotkeyAction::Save))
-        } else if self.toggle == Binding::Gamepad(button) {
-            Some(Intent::Hotkey(HotkeyAction::Toggle))
-        } else {
-            None
-        }
-    }
-}
-
-/// Off-Windows / headless: no OS registration, but the same type exists so the
-/// app's plumbing compiles unchanged. `rebind` still validates, which keeps the
-/// "invalid shortcut" messages testable everywhere.
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub struct Registered {
-    save: Binding,
-    toggle: Binding,
-}
-
-#[cfg(any(not(windows), feature = "headless-sim"))]
-impl Registered {
-    pub fn install(save: &str, toggle: &str) -> Result<Self, String> {
-        Ok(Self {
-            save: resolve_or_default_binding(save, "Alt+C")?,
-            toggle: resolve_or_default_binding(toggle, "Alt+Shift+C")?,
-        })
-    }
-
-    /// Off-Windows there is no OS to refuse a combo, so this is the same as
-    /// [`Registered::install`]. It exists so the call sites read the same on
-    /// every platform.
-    pub fn unbound(save: &str, toggle: &str) -> Result<Self, String> {
-        Self::install(save, toggle)
-    }
-
-    pub fn rebind(
-        &mut self,
-        action: crate::ui::deck::HotkeyAction,
-        new_accelerator: &str,
-    ) -> Result<(), String> {
-        let new_key = Binding::parse(new_accelerator)?;
-        match action {
-            crate::ui::deck::HotkeyAction::Save => self.save = new_key,
-            crate::ui::deck::HotkeyAction::Toggle => self.toggle = new_key,
-        }
-        Ok(())
-    }
-
-    pub fn intent_for(&self, id: u32) -> Option<crate::ui::deck::Intent> {
-        use crate::ui::deck::{HotkeyAction, Intent};
-        if self.save.keyboard_id() == Some(id) {
-            Some(Intent::Hotkey(HotkeyAction::Save))
-        } else if self.toggle.keyboard_id() == Some(id) {
-            Some(Intent::Hotkey(HotkeyAction::Toggle))
-        } else {
-            None
-        }
-    }
-
     pub fn intent_for_button(&self, button: GamepadButton) -> Option<crate::ui::deck::Intent> {
         use crate::ui::deck::{HotkeyAction, Intent};
         if self.save == Binding::Gamepad(button) {

@@ -39,21 +39,14 @@ pub enum TrayAction {
 }
 
 /// Item ids are strings because `muda` matches them back as `MenuId`.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 const ID_SAVE: &str = "tray-save";
-#[cfg(all(windows, not(feature = "headless-sim")))]
 const ID_SAVE_30: &str = "tray-save-30";
-#[cfg(all(windows, not(feature = "headless-sim")))]
 const ID_TOGGLE: &str = "tray-toggle";
-#[cfg(all(windows, not(feature = "headless-sim")))]
 const ID_SHOW: &str = "tray-show";
-#[cfg(all(windows, not(feature = "headless-sim")))]
 const ID_FOLDER: &str = "tray-folder";
-#[cfg(all(windows, not(feature = "headless-sim")))]
 const ID_QUIT: &str = "tray-quit";
 
 /// Owns the tray icon and the receiver side of the action channel.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub struct Tray {
     /// Never read. Its only job is to stay alive: dropping `TrayIcon` removes
     /// the icon from the notification area.
@@ -62,7 +55,6 @@ pub struct Tray {
 
 /// The icon is embedded at compile time from the same PNG set the installer
 /// uses. Decoding is cheap (~2 KB) and happens once at startup.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 fn icon() -> Result<tray_icon::Icon, String> {
     const ICON_PNG: &[u8] = include_bytes!("../../icons/32x32.png");
     let img = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png)
@@ -81,7 +73,6 @@ fn icon() -> Result<tray_icon::Icon, String> {
 /// The action receiver is returned separately because it is *moved into* the
 /// drain task, while the icon must stay owned by the caller for the process
 /// lifetime.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn install() -> (Option<Tray>, Receiver<TrayAction>) {
     use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tray_icon::{TrayIconBuilder, TrayIconEvent};
@@ -151,16 +142,4 @@ pub fn install() -> (Option<Tray>, Receiver<TrayAction>) {
             (None, actions)
         }
     }
-}
-
-/// Off-Windows / headless there is no tray at all, so `Tray` does not exist.
-/// The channel is still created so the app's drain task can be spawned
-/// unconditionally and simply never receives anything.
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub struct Tray;
-
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn install() -> (Option<Tray>, Receiver<TrayAction>) {
-    let (_tx, rx) = channel();
-    (None, rx)
 }

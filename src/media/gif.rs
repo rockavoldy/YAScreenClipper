@@ -7,8 +7,8 @@
 //! network — a one-shot export that leaves the live ring buffer untouched.
 //!
 //! The pure helpers (`frame_timestamps`, `resize_nearest_rgb`,
-//! `bgra_to_rgb`, `suggested_gif_path`) live outside the `imp` gates so the
-//! sampling and pixel math are unit-testable on any platform.
+//! `bgra_to_rgb`, `suggested_gif_path`) live outside `imp` so the
+//! sampling and pixel math are unit-testable without Media Foundation.
 
 use std::path::{Path, PathBuf};
 
@@ -100,7 +100,7 @@ pub fn bgra_to_rgb(src: &[u8]) -> Vec<u8> {
 /// quality win for a palette-limited GIF.
 ///
 /// Pure and deterministic (fixed-point source coordinate stepping), so the
-/// pixel math is unit-testable on any platform.
+/// pixel math is unit-testable without Media Foundation.
 pub fn resize_bilinear_rgb(
     src: &[u8],
     src_w: u32,
@@ -149,7 +149,6 @@ pub fn resize_bilinear_rgb(
 /// `nearest(r, g, b)` returns a palette index for the given colour (which may
 /// sit outside [0, 255] because error diffusion overshoots — callers clamp).
 /// Pure and deterministic (row-major scan).
-#[cfg(any(test, all(windows, not(feature = "headless-sim"))))]
 fn dither_fs_core(
     frame: &[u8],
     w: u32,
@@ -242,7 +241,6 @@ pub fn dither_fs_rgb(frame: &[u8], w: u32, h: u32, palette: &[u8]) -> Vec<u8> {
 /// Windows-only: error diffusion whose nearest lookup is NeuQuant's O(1)
 /// index cube instead of the linear 256-colour scan — keeps export fast at
 /// 720 px while still killing banding.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn dither_fs_quant(
     frame: &[u8],
     w: u32,
@@ -290,7 +288,6 @@ pub fn suggested_gif_path(source: &Path) -> PathBuf {
 //                        WINDOWS IMPLEMENTATION
 // ===========================================================================
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 mod imp {
     use super::*;
     use windows::core::PCWSTR;
@@ -602,28 +599,6 @@ mod imp {
     }
 }
 
-// ===========================================================================
-//                          NON-WINDOWS FALLBACK
-// ===========================================================================
-
-#[cfg(any(not(windows), feature = "headless-sim"))]
-mod imp {
-    use super::*;
-
-    pub(super) fn export_gif(
-        _source: &Path,
-        _dest: &Path,
-        _start: f32,
-        _end: f32,
-        _width: u32,
-        _fps: u32,
-    ) -> RResult<GifStats> {
-        Err(RecorderError::Other(
-            "GIF export requires Windows Media Foundation".into(),
-        ))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Public dispatch
 // ---------------------------------------------------------------------------
@@ -651,7 +626,7 @@ pub fn export_gif(
 }
 
 // ---------------------------------------------------------------------------
-// Tests (pure helpers only — the MF pipeline needs Windows)
+// Tests (pure helpers only — the MF pipeline needs a real clip)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

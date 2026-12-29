@@ -25,10 +25,10 @@ path = "src/main.rs"
 [dependencies]
 # ------------------------------------------------------------------- UI stack
 # gpui-kit re-exports gpui (as `gpui`), gpui-base and gpui-component, so all
-# three must stay on the exact same gpui-pre snapshot. `=0.9.0` and the
-# committed Cargo.lock are deliberate: gpui-kit pins gpui-pre with `=` and a
-# patch bump of either crate can therefore break the lockfile.
-gpui-kit = "=0.9.0"
+# three must stay on the exact same gpui release. `=1.2.0` and the committed
+# Cargo.lock are deliberate: gpui-kit pins the official gpui crates with `=`
+# (0.3.0 here), and a gpui-kit minor release may move to a gpui with API changes.
+gpui-kit = "=1.2.0"
 
 # ------------------------------------------------------------------ Platform
 # tray-icon and global-hotkey both create a Win32 window and require a message
@@ -71,7 +71,7 @@ color_quant = "1.1"
 # Gamepad buttons for the global hotkeys. `gilrs` reads controllers through
 # Windows Gaming Input (including raw controllers), so pads Windows does not
 # expose through XInput still work. Windows-only like the rest of the shipping
-# app; every other build uses the stub in `platform::gamepad`.
+# app.
 gilrs = "0.11.2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -133,14 +133,6 @@ version = "0.58.0"
 # builds everywhere; only the call in build.rs is Windows-only.
 [build-dependencies]
 embed-resource = "3.0.11"
-
-[features]
-# Allows `cargo run --features headless-sim` on non-Windows dev machines: the
-# capture engine falls back to a deterministic synthetic pipeline and every
-# UI-side platform module degrades to a stub, so the whole app builds and its
-# policy tests run without Windows capture hardware.
-default = []
-headless-sim = []
 
 # ---------------------------------------------------------------------------
 # Packaging (cargo-packager)

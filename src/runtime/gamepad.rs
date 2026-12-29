@@ -20,7 +20,6 @@ pub const POLL: Duration = Duration::from_millis(16);
 /// While the settings recorder is armed the press binds the button; otherwise
 /// it is looked up in the registry and dispatched exactly like a keyboard
 /// hotkey.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn start(deck: WeakEntity<Deck>, cx: &mut gpui_kit::App) {
     let buttons = crate::platform::gamepad::listen();
     cx.spawn(async move |cx| loop {
@@ -44,7 +43,3 @@ pub fn start(deck: WeakEntity<Deck>, cx: &mut gpui_kit::App) {
     })
     .detach();
 }
-
-/// Off-Windows / headless there is no backend, so there is nothing to drain.
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn start(_deck: WeakEntity<Deck>, _cx: &mut gpui_kit::App) {}

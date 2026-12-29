@@ -320,7 +320,6 @@ pub fn suggested_trim_path(source: &Path) -> PathBuf {
 //                        WINDOWS IMPLEMENTATION
 // ===========================================================================
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 mod imp {
     use super::*;
     use windows::core::PCWSTR;
@@ -660,45 +659,6 @@ mod imp {
                 / HNS_PER_SECOND as f32;
             Ok((duration, snapped))
         }
-    }
-}
-
-// ===========================================================================
-//                          NON-WINDOWS FALLBACK
-// ===========================================================================
-
-#[cfg(any(not(windows), feature = "headless-sim"))]
-mod imp {
-    use super::*;
-
-    pub(super) fn probe(path: &Path) -> RResult<ProbeResult> {
-        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        Ok(ProbeResult {
-            // 12 Mbit/s nominal ⇒ good enough for the simulated pipeline.
-            duration_seconds: (len as f32 * 8.0 / 12_000_000.0).max(0.5),
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            has_audio: true,
-        })
-    }
-
-    pub(super) fn extract_frame_png(
-        _path: &Path,
-        _at: f32,
-        _max_width: u32,
-    ) -> RResult<Vec<u8>> {
-        Err(RecorderError::Other("frame extraction requires Windows".into()))
-    }
-
-    pub(super) fn trim(source: &Path, dest: &Path, start: f32, end: f32) -> RResult<(f32, f32)> {
-        let bytes = std::fs::read(source)?;
-        let probe = probe(source)?;
-        let total = probe.duration_seconds.max(0.001);
-        let a = ((start / total).clamp(0.0, 1.0) * bytes.len() as f32) as usize;
-        let b = ((end / total).clamp(0.0, 1.0) * bytes.len() as f32) as usize;
-        std::fs::write(dest, &bytes[a.min(bytes.len())..b.min(bytes.len()).max(a.min(bytes.len()))])?;
-        Ok(((end - start).max(0.0), start))
     }
 }
 

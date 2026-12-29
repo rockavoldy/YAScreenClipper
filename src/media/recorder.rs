@@ -158,7 +158,6 @@ impl RateControl {
     }
 
     /// `eAVEncCommonRateControlMode_*` from `codecapi.h`.
-    #[cfg_attr(any(not(windows), feature = "headless-sim"), allow(dead_code))]
     fn codec_mode(self) -> u32 {
         match self {
             RateControl::Cbr => 0,
@@ -946,7 +945,6 @@ impl Drop for CaptureEngine {
 //                        WINDOWS IMPLEMENTATION
 // ===========================================================================
 
-#[cfg(all(windows, not(feature = "headless-sim")))]
 mod win {
     use super::*;
     use windows::core::{Interface, PCWSTR, PWSTR};
@@ -2684,137 +2682,16 @@ float4 PSMain(VSOut i) : SV_Target {
 
 }
 
-// ===========================================================================
-//                  CROSS-PLATFORM / SIMULATION IMPLEMENTATION
-// ===========================================================================
-//
-// Compiled on non-Windows hosts (or with `--features headless-sim`) so the IPC
-// surface, ring-buffer logic and the entire UI remain testable off-Windows.
-
-#[cfg(any(not(windows), feature = "headless-sim"))]
-mod sim {
-    use super::*;
-
-    pub(super) fn rss_bytes() -> u64 {
-        18 * 1024 * 1024
-    }
-
-    pub(super) fn boost_thread() {}
-
-    pub(super) fn mux(
-        path: &Path,
-        header: &VideoFormatHeader,
-        video: &[EncodedPacket],
-        _audio: &[EncodedPacket],
-    ) -> RResult<()> {
-        // Emit a structurally valid (if tiny) file so downstream code paths -
-        // metadata scan, trimming, deletion - all still exercise real IO.
-        let mut bytes = Vec::with_capacity(1024 + video.len() * 32);
-        bytes.extend_from_slice(&[
-            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0x00, 0x00,
-            0x02, 0x00, b'i', b's', b'o', b'm', b'i', b's', b'o', b'2',
-        ]);
-        bytes.extend_from_slice(&header.sequence_header);
-        for p in video {
-            bytes.extend_from_slice(&p.data);
-        }
-        std::fs::write(path, bytes)?;
-        Ok(())
-    }
-
-    pub(super) fn capture_loop(
-        shared: Arc<SharedState>,
-        cfg: RecorderConfig,
-        fmt: Arc<Mutex<Option<VideoFormatHeader>>>,
-    ) {
-        let w = if cfg.width == 0 { 1920 } else { cfg.width };
-        let h = if cfg.height == 0 { 1080 } else { cfg.height };
-
-        *shared.encoder.write() = EncoderInfo {
-            vendor: EncoderVendor::MediaFoundationSoftware,
-            friendly_name: "Synthetic pipeline (headless-sim)".into(),
-            codec: cfg.codec.as_str().into(),
-            hardware: false,
-            adapter_name: "Virtual Adapter".into(),
-            dedicated_vram_mb: 0,
-        };
-        *shared.dimensions.write() = (w, h);
-        *fmt.lock() = Some(VideoFormatHeader {
-            width: w,
-            height: h,
-            fps_num: cfg.target_fps,
-            fps_den: 1,
-            bitrate: cfg.bitrate_kbps * 1000,
-            profile: 100,
-            codec: 0,
-            sequence_header: vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A],
-        });
-        shared.set_state(EngineState::Buffering);
-
-        let frame_hns = HNS_PER_SECOND / cfg.target_fps.max(1) as i64;
-        let bytes_per_frame = (cfg.bitrate_kbps as usize * 1000 / 8) / cfg.target_fps.max(1) as usize;
-        let interval = Duration::from_secs_f64(1.0 / cfg.target_fps.max(1) as f64);
-        let mut pts = 0i64;
-        let mut n = 0u64;
-        let mut was_gated = false;
-        let generation = shared.generation.load(Ordering::Acquire);
-        let start = Instant::now();
-
-        while !shared.stop_requested.load(Ordering::Acquire) {
-            // Privacy mode: no game focused → nothing enters the ring buffer.
-            if shared.privacy_gate.load(Ordering::Acquire) {
-                was_gated = true;
-                std::thread::sleep(interval);
-                continue;
-            }
-            // Resuming from a gate: restart the GOP cadence so the buffer
-            // begins on a key frame again.
-            if was_gated {
-                was_gated = false;
-                n = 0;
-            }
-            let key = n % cfg.target_fps.max(1) as u64 == 0;
-            let size = if key { bytes_per_frame * 6 } else { bytes_per_frame };
-            let pkt = EncodedPacket {
-                track: TrackKind::Video,
-                data: Arc::from(vec![(n % 251) as u8; size.max(64)].into_boxed_slice()),
-                pts_hns: pts,
-                duration_hns: frame_hns,
-                keyframe: key,
-                generation,
-            };
-            shared.ring.lock().push(pkt);
-            shared.frames_encoded.fetch_add(1, Ordering::Relaxed);
-            shared.encode_ns_total.fetch_add(1_400_000, Ordering::Relaxed);
-            shared.submit_ns_total.fetch_add(300_000, Ordering::Relaxed);
-            pts += frame_hns;
-            n += 1;
-            if n % 30 == 0 {
-                *shared.capture_fps.write() = n as f32 / start.elapsed().as_secs_f32().max(0.001);
-            }
-            std::thread::sleep(interval);
-        }
-
-        shared.set_state(EngineState::Idle);
-        shared.running.store(false, Ordering::Release);
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Platform dispatch
+// Engine entry points
 // ---------------------------------------------------------------------------
-
-#[cfg(all(windows, not(feature = "headless-sim")))]
-use win as platform;
-#[cfg(any(not(windows), feature = "headless-sim"))]
-use sim as platform;
 
 fn capture_thread_main(
     shared: Arc<SharedState>,
     cfg: RecorderConfig,
     fmt: Arc<Mutex<Option<VideoFormatHeader>>>,
 ) {
-    platform::capture_loop(shared, cfg, fmt);
+    win::capture_loop(shared, cfg, fmt);
 }
 
 fn mux_packets_to_mp4(
@@ -2823,15 +2700,15 @@ fn mux_packets_to_mp4(
     video: &[EncodedPacket],
     audio: &[EncodedPacket],
 ) -> RResult<()> {
-    platform::mux(path, header, video, audio)
+    win::mux(path, header, video, audio)
 }
 
 pub fn process_rss_bytes() -> u64 {
-    platform::rss_bytes()
+    win::rss_bytes()
 }
 
 fn set_thread_priority_above_normal() {
-    platform::boost_thread();
+    win::boost_thread();
 }
 
 // ---------------------------------------------------------------------------
@@ -2850,67 +2727,51 @@ pub struct MonitorInfo {
 }
 
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
-    #[cfg(all(windows, not(feature = "headless-sim")))]
-    {
-        use windows::Win32::Graphics::Dxgi::*;
-        let mut out = Vec::new();
-        unsafe {
-            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-                return out;
-            };
-            let mut flat = 0u32;
-            let mut ai = 0u32;
-            while let Ok(adapter) = factory.EnumAdapters1(ai) {
-                let Ok(adesc) = adapter.GetDesc1() else {
-                    ai += 1;
-                    continue;
-                };
-                let adapter_name = String::from_utf16_lossy(
-                    &adesc.Description[..adesc
-                        .Description
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(adesc.Description.len())],
-                );
-                let mut oi = 0u32;
-                while let Ok(output) = adapter.EnumOutputs(oi) {
-                    if let Ok(odesc) = output.GetDesc() {
-                        let r = odesc.DesktopCoordinates;
-                        out.push(MonitorInfo {
-                            index: flat,
-                            name: String::from_utf16_lossy(
-                                &odesc.DeviceName[..odesc
-                                    .DeviceName
-                                    .iter()
-                                    .position(|&c| c == 0)
-                                    .unwrap_or(odesc.DeviceName.len())],
-                            ),
-                            width: (r.right - r.left) as u32,
-                            height: (r.bottom - r.top) as u32,
-                            refresh_hz: 0,
-                            primary: r.left == 0 && r.top == 0,
-                            adapter: adapter_name.clone(),
-                        });
-                    }
-                    flat += 1;
-                    oi += 1;
-                }
+    use windows::Win32::Graphics::Dxgi::*;
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        let mut flat = 0u32;
+        let mut ai = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(ai) {
+            let Ok(adesc) = adapter.GetDesc1() else {
                 ai += 1;
+                continue;
+            };
+            let adapter_name = String::from_utf16_lossy(
+                &adesc.Description[..adesc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(adesc.Description.len())],
+            );
+            let mut oi = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(oi) {
+                if let Ok(odesc) = output.GetDesc() {
+                    let r = odesc.DesktopCoordinates;
+                    out.push(MonitorInfo {
+                        index: flat,
+                        name: String::from_utf16_lossy(
+                            &odesc.DeviceName[..odesc
+                                .DeviceName
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(odesc.DeviceName.len())],
+                        ),
+                        width: (r.right - r.left) as u32,
+                        height: (r.bottom - r.top) as u32,
+                        refresh_hz: 0,
+                        primary: r.left == 0 && r.top == 0,
+                        adapter: adapter_name.clone(),
+                    });
+                }
+                flat += 1;
+                oi += 1;
             }
+            ai += 1;
         }
-        out
     }
-
-    #[cfg(any(not(windows), feature = "headless-sim"))]
-    {
-        vec![MonitorInfo {
-            index: 0,
-            name: "\\\\.\\DISPLAY1 (virtual)".into(),
-            width: 1920,
-            height: 1080,
-            refresh_hz: 60,
-            primary: true,
-            adapter: "Virtual Adapter".into(),
-        }]
-    }
+    out
 }

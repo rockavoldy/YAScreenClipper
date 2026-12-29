@@ -32,7 +32,7 @@ fn main() {
         //    the shipped binary would have no icon.
         //
         //    The DPI-awareness / UAC manifest is deliberately *not* emitted
-        //    here. gpui-pre already embeds its own manifest (`1 RT_MANIFEST`)
+        //    here. gpui already embeds its own manifest (`1 RT_MANIFEST`)
         //    through its default `windows-manifest` feature, which covers DPI
         //    awareness, UAC `asInvoker`, SegmentHeap and the Common-Controls 6
         //    dependency. Adding a second manifest through `/MANIFESTINPUT` +

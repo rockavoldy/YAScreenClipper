@@ -53,7 +53,6 @@ pub fn spawn_tray(deck: WeakEntity<Deck>, tray: Receiver<TrayAction>, cx: &mut g
 ///
 /// Only `Pressed` is acted on: `Released` also fires, and acting on both would
 /// flush twice per keypress.
-#[cfg(all(windows, not(feature = "headless-sim")))]
 pub fn spawn_hotkeys(
     deck: WeakEntity<Deck>,
     hotkeys: std::sync::Arc<parking_lot::Mutex<crate::platform::hotkeys::Registered>>,
@@ -82,14 +81,4 @@ pub fn spawn_hotkeys(
         }
     })
     .detach();
-}
-
-/// Off-Windows / headless there is no global hotkey manager; the menu and the
-/// deck buttons are the whole surface.
-#[cfg(any(not(windows), feature = "headless-sim"))]
-pub fn spawn_hotkeys(
-    _deck: WeakEntity<Deck>,
-    _hotkeys: std::sync::Arc<parking_lot::Mutex<crate::platform::hotkeys::Registered>>,
-    _cx: &mut gpui_kit::App,
-) {
 }
