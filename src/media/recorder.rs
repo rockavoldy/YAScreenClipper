@@ -905,6 +905,7 @@ impl Drop for CaptureEngine {
 
 mod win {
     use super::*;
+    use std::mem::ManuallyDrop;
     use windows::core::{Interface, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HANDLE, HMODULE, TRUE};
     use windows::Win32::Graphics::Direct3D::{
@@ -1338,30 +1339,35 @@ mod win {
                 let in_view =
                     in_view.ok_or_else(|| RecorderError::Other("no vp input view".into()))?;
 
-                let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: TRUE,
                     OutputIndex: 0,
                     InputFrameOrField: 0,
                     PastFrames: 0,
                     FutureFrames: 0,
-                    pInputSurface: std::mem::ManuallyDrop::new(Some(in_view.clone())),
+                    pInputSurface: ManuallyDrop::new(Some(in_view)),
                     ..Default::default()
-                };
+                }];
 
-                self.vcontext
-                    .VideoProcessorBlt(&self.processor, &self.out_view, 0, &[stream])
-                    .map_err(|e| {
-                        RecorderError::Win(format!(
-                            "{} (0x{:08X}) [{}x{} {:?} -> {}x{} NV12]",
-                            e.message(),
-                            e.code().0 as u32,
-                            src_desc.Width,
-                            src_desc.Height,
-                            src_desc.Format,
-                            self.dst_w,
-                            self.dst_h
-                        ))
-                    })
+                let converted =
+                    self.vcontext
+                        .VideoProcessorBlt(&self.processor, &self.out_view, 0, &streams);
+                // The struct does not release the view by itself, and a view
+                // left behind keeps its texture alive.
+                ManuallyDrop::drop(&mut streams[0].pInputSurface);
+
+                converted.map_err(|e| {
+                    RecorderError::Win(format!(
+                        "{} (0x{:08X}) [{}x{} {:?} -> {}x{} NV12]",
+                        e.message(),
+                        e.code().0 as u32,
+                        src_desc.Width,
+                        src_desc.Height,
+                        src_desc.Format,
+                        self.dst_w,
+                        self.dst_h
+                    ))
+                })
             }
         }
     }
@@ -1663,8 +1669,10 @@ float4 PSMain(VSOut i) : SV_Target {
 
                 let mut chosen: Option<(IMFActivate, String)> = None;
                 if count > 0 && !activates.is_null() {
-                    let slice = std::slice::from_raw_parts(activates, count as usize);
-                    for act in slice.iter().flatten() {
+                    let slice = std::slice::from_raw_parts_mut(activates, count as usize);
+                    // Taken out of the array, because freeing the array does
+                    // not release what is in it.
+                    for act in slice.iter_mut().filter_map(Option::take) {
                         let mut name = PWSTR::null();
                         let mut len = 0u32;
                         let friendly = if act
@@ -1680,7 +1688,7 @@ float4 PSMain(VSOut i) : SV_Target {
                             "Hardware Encoder".to_string()
                         };
                         if chosen.is_none() {
-                            chosen = Some((act.clone(), friendly));
+                            chosen = Some((act, friendly));
                         }
                     }
                     windows::Win32::System::Com::CoTaskMemFree(Some(
@@ -1970,12 +1978,15 @@ float4 PSMain(VSOut i) : SV_Target {
             let mut status = 0u32;
             let mut out = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(None),
+                pSample: ManuallyDrop::new(None),
                 dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
+                pEvents: ManuallyDrop::new(None),
             }];
-
-            match self.transform.ProcessOutput(0, &mut out, &mut status) {
+            let result = self.transform.ProcessOutput(0, &mut out, &mut status);
+            // Both are ours to release, whatever the result.
+            let sample = ManuallyDrop::take(&mut out[0].pSample);
+            drop(ManuallyDrop::take(&mut out[0].pEvents));
+            match result {
                 Ok(()) => {}
                 // Some drivers return `E_UNEXPECTED` instead of
                 // `MF_E_TRANSFORM_NEED_MORE_INPUT` when called without a
@@ -1993,9 +2004,8 @@ float4 PSMain(VSOut i) : SV_Target {
                 Err(e) => return Err(hr(e)),
             }
 
-            let sample = match std::mem::ManuallyDrop::take(&mut out[0].pSample) {
-                Some(s) => s,
-                None => return Ok(false),
+            let Some(sample) = sample else {
+                return Ok(false);
             };
 
             let pts = sample.GetSampleTime().unwrap_or(0);

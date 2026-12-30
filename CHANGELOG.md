@@ -200,6 +200,9 @@ IPC layer are gone.
   it used to stay in memory and could be saved later.
 - **A failed save no longer leaves the deck on SAVING**, and stopping the buffer
   during a save no longer shows it as armed afterwards.
+- **Recording no longer leaks graphics memory.** Every recorded frame left a small
+  graphics object behind, 216,000 an hour at 60 fps, and those kept old textures in
+  memory after a resolution change or a lost device.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 
