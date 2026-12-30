@@ -226,7 +226,6 @@ pub enum EngineState {
     Idle,
     Starting,
     Buffering,
-    Flushing,
     Recovering,
     Error,
 }
@@ -234,6 +233,9 @@ pub enum EngineState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStats {
     pub state: EngineState,
+    /// A save is writing its file. Separate from `state`, because the engine can
+    /// stop, fail or recover while that happens.
+    pub flushing: bool,
     pub encoder: EncoderInfo,
     pub width: u32,
     pub height: u32,
@@ -321,6 +323,8 @@ struct SharedState {
     /// capture. The guarantee that nothing is stored is the ring's own gate;
     /// both change together in [`CaptureEngine::set_privacy_gate`].
     privacy_gate: AtomicBool,
+    /// Set for the duration of a save, see [`FlushFlag`].
+    flushing: AtomicBool,
     generation: Arc<AtomicU32>,
     dropped_frames: AtomicU64,
     device_resets: AtomicU32,
@@ -347,6 +351,7 @@ impl SharedState {
             stop_requested: AtomicBool::new(false),
             force_device_reset: AtomicBool::new(false),
             privacy_gate: AtomicBool::new(false),
+            flushing: AtomicBool::new(false),
             generation: Arc::new(AtomicU32::new(1)),
             dropped_frames: AtomicU64::new(0),
             device_resets: AtomicU32::new(0),
@@ -434,6 +439,23 @@ pub fn default_output_dir() -> PathBuf {
 // CaptureEngine - the public facade used by `commands.rs`
 // ---------------------------------------------------------------------------
 
+/// Marks a save as running for as long as it lives, so every way out of
+/// [`CaptureEngine::flush_to_disk`] clears the flag.
+struct FlushFlag<'a>(&'a AtomicBool);
+
+impl<'a> FlushFlag<'a> {
+    fn raise(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for FlushFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct CaptureEngine {
     shared: Arc<SharedState>,
     config: RwLock<RecorderConfig>,
@@ -493,6 +515,7 @@ impl CaptureEngine {
 
         EngineStats {
             state: *self.shared.state.read(),
+            flushing: self.shared.flushing.load(Ordering::Acquire),
             encoder: self.shared.encoder.read().clone(),
             width: w,
             height: h,
@@ -700,6 +723,7 @@ impl CaptureEngine {
         if !self.is_running() {
             return Err(RecorderError::NotRunning);
         }
+        let _flushing = FlushFlag::raise(&self.shared.flushing);
         let t0 = Instant::now();
         let cfg = self.config.read().clone();
 
@@ -719,9 +743,6 @@ impl CaptureEngine {
             .clone()
             .ok_or_else(|| RecorderError::Other("encoder header not ready yet".into()))?;
 
-        let prev_state = *self.shared.state.read();
-        self.shared.set_state(EngineState::Flushing);
-
         let file_name =
             crate::media::library::clip_file_name(chrono::Local::now().naive_local());
         let out_dir = match &cfg.output_subfolder {
@@ -740,7 +761,6 @@ impl CaptureEngine {
         mux_packets_to_mp4(&path, &header, &video, &audio)?;
 
         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        self.shared.set_state(prev_state);
 
         Ok(ClipWriteResult {
             path: path.to_string_lossy().to_string(),
@@ -2615,6 +2635,69 @@ mod tests {
             buffer_seconds,
             ..RecorderConfig::default()
         }
+    }
+
+    /// An engine that looks armed and holds one frame, without touching the
+    /// GPU: the save path only needs the ring.
+    fn armed_engine(cfg: RecorderConfig) -> CaptureEngine {
+        let engine = CaptureEngine::new();
+        engine.install_config(&cfg);
+        engine.shared.running.store(true, Ordering::Release);
+        engine.shared.set_state(EngineState::Buffering);
+        engine.shared.ring.lock().push(EncodedPacket {
+            track: TrackKind::Video,
+            data: Arc::from(vec![0u8; 16].into_boxed_slice()),
+            pts_hns: 0,
+            duration_hns: HNS_PER_SECOND / 60,
+            keyframe: true,
+            generation: 1,
+        });
+        engine
+    }
+
+    /// Undoes `armed_engine`, so dropping the engine has nothing to stop.
+    fn disarm(engine: &CaptureEngine) {
+        engine.shared.running.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_engine_state_alone() {
+        // A file where the output folder should be: the save gets past the
+        // snapshot and then fails.
+        let blocker = std::env::temp_dir().join(format!(
+            "yascreenclipper-flush-test-{}",
+            std::process::id()
+        ));
+        std::fs::write(&blocker, b"x").unwrap();
+        let engine = armed_engine(RecorderConfig {
+            output_dir: blocker.join("clips"),
+            ..config(60)
+        });
+        *engine.video_format.lock() = Some(VideoFormatHeader::default());
+
+        assert!(engine.flush_to_disk(None).is_err());
+        let stats = engine.stats();
+        assert_eq!(stats.state, EngineState::Buffering);
+        assert!(!stats.flushing, "a failed save must not stay on SAVING");
+
+        disarm(&engine);
+        std::fs::remove_file(&blocker).ok();
+    }
+
+    #[test]
+    fn a_save_that_fails_early_clears_the_flag_too() {
+        let engine = armed_engine(config(60));
+        // No header yet: the encoder has not produced anything.
+        assert!(engine.flush_to_disk(None).is_err());
+        assert!(!engine.stats().flushing);
+
+        engine.shared.ring.lock().clear();
+        assert!(matches!(
+            engine.flush_to_disk(None),
+            Err(RecorderError::EmptyBuffer)
+        ));
+        assert!(!engine.stats().flushing);
+        disarm(&engine);
     }
 
     #[test]

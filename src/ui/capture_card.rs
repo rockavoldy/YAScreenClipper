@@ -58,18 +58,17 @@ pub fn save_block(stats: &EngineStats, busy: bool) -> Option<SaveBlock> {
     None
 }
 
-/// Buffering and flushing are both "armed": a flush still holds the ring.
 pub fn is_armed(state: EngineState) -> bool {
-    matches!(state, EngineState::Buffering | EngineState::Flushing)
+    state == EngineState::Buffering
 }
 
 /// Short label for the armed pill in the titlebar.
-pub fn state_label(state: EngineState) -> &'static str {
-    match state {
+pub fn state_label(stats: &EngineStats) -> &'static str {
+    match stats.state {
         EngineState::Idle => "IDLE",
         EngineState::Starting => "STARTING",
+        EngineState::Buffering if stats.flushing => "SAVING",
         EngineState::Buffering => "ARMED",
-        EngineState::Flushing => "SAVING",
         EngineState::Recovering => "RECOVERING",
         EngineState::Error => "ERROR",
     }
@@ -375,6 +374,7 @@ mod tests {
     fn idle() -> EngineStats {
         EngineStats {
             state: EngineState::Idle,
+            flushing: false,
             encoder: EncoderInfo::default(),
             width: 0,
             height: 0,
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn flushing_still_counts_as_armed() {
         let mut s = armed();
-        s.state = EngineState::Flushing;
+        s.flushing = true;
         assert!(is_armed(s.state));
         assert_eq!(save_block(&s, false), None);
     }
@@ -555,18 +555,22 @@ mod tests {
 
     #[test]
     fn state_labels_are_uppercase_and_short() {
-        assert_eq!(state_label(EngineState::Buffering), "ARMED");
-        assert_eq!(state_label(EngineState::Flushing), "SAVING");
-        assert_eq!(state_label(EngineState::Idle), "IDLE");
+        let mut s = armed();
+        assert_eq!(state_label(&s), "ARMED");
+        s.flushing = true;
+        assert_eq!(state_label(&s), "SAVING");
+        // The engine stopped while a save was still writing.
+        s.state = EngineState::Idle;
+        assert_eq!(state_label(&s), "IDLE");
         for state in [
             EngineState::Idle,
             EngineState::Starting,
             EngineState::Buffering,
-            EngineState::Flushing,
             EngineState::Recovering,
             EngineState::Error,
         ] {
-            let label = state_label(state);
+            s.state = state;
+            let label = state_label(&s);
             assert!(label.len() <= 10, "{label} is too long for the pill");
             assert_eq!(label, label.to_ascii_uppercase());
         }

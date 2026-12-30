@@ -140,7 +140,7 @@ Settings, ECO and engine start all write the live buffer length. Re-arming or re
 
 [flush_to_disk](../src/media/recorder.rs#L868) restores the previous state when it finishes. If the engine stopped during the save, the UI can show it as armed. If the save fails, the state stays on `Flushing`.
 
-- [ ] Track flushing as a separate flag that is always cleared.
+- [x] Track flushing as a separate flag that is always cleared.
 
 **Phase 2 is done when** tests cover ECO followed by a re-arm, a failed patch leaving settings unchanged, and a failed save. Rapid bitrate changes and quitting mid-save need checking on Windows.
 

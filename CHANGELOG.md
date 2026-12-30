@@ -149,6 +149,8 @@ IPC layer are gone.
 - **The app can't become unreachable.** Closing the window hides it only when the
   tray icon exists; otherwise it quits. Starting the app a second time shows the
   running copy instead of starting another recorder.
+- **A failed save no longer leaves the deck on SAVING**, and stopping the buffer
+  during a save no longer shows it as armed afterwards.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 
