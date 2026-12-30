@@ -203,6 +203,10 @@ IPC layer are gone.
 - **Recording no longer leaks graphics memory.** Every recorded frame left a small
   graphics object behind, 216,000 an hour at 60 fps, and those kept old textures in
   memory after a resolution change or a lost device.
+- **Recording can't get stuck waiting for the encoder.** On a busy PC the capture
+  thread could wait for a signal it had already received. Recording then stopped,
+  and so did disarming. It now waits two frames at most, and a frame that isn't
+  taken in that time counts as dropped.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 

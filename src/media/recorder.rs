@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use super::encoder_events::{EncoderEvent, EventLedger, Next};
 use super::ring::{EncodedPacket, RollingRingBuffer, TrackKind};
 use super::telemetry::{FrameStats, FrameTelemetry};
 
@@ -1612,13 +1613,13 @@ float4 PSMain(VSOut i) : SV_Target {
     // ------------------------------------------------ hardware H.264 MFT
     pub(super) struct HardwareEncoder {
         transform: IMFTransform,
+        /// Set for asynchronous encoders, which every hardware encoder is. They
+        /// say when they want a frame and when they have a packet.
         events: Option<IMFMediaEventGenerator>,
+        ledger: EventLedger,
         _dxgi_manager: IMFDXGIDeviceManager,
         pub info: EncoderInfo,
         pub header: VideoFormatHeader,
-        async_mode: bool,
-        pending_input: u32,
-        pending_output: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -1821,7 +1822,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 }
 
                 let events: Option<IMFMediaEventGenerator> = if async_mode {
-                    transform.cast().ok()
+                    Some(transform.cast().map_err(hr)?)
                 } else {
                     None
                 };
@@ -1853,6 +1854,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 Ok(Self {
                     transform,
                     events,
+                    ledger: EventLedger::default(),
                     _dxgi_manager: manager,
                     info: EncoderInfo {
                         vendor,
@@ -1872,9 +1874,6 @@ float4 PSMain(VSOut i) : SV_Target {
                         codec: if codec == Codec::H264 { 0 } else { 1 },
                         sequence_header,
                     },
-                    async_mode,
-                    pending_input: 0,
-                    pending_output: 0,
                     width,
                     height,
                     fps,
@@ -1882,26 +1881,25 @@ float4 PSMain(VSOut i) : SV_Target {
             }
         }
 
-        /// Feeds one NV12 texture. `force_key` is used right after a device
-        /// reset so the new generation always begins with an IDR. Returns
-        /// whether the encoder took the frame.
+        /// Offers one NV12 texture to the encoder and returns whether it took it.
+        /// If it isn't ready, waits up to `patience` for it. Packets that are
+        /// finished in the meantime go to `sink`.
+        ///
+        /// `force_key` is used right after a device reset so the new generation
+        /// always begins with an IDR.
         pub fn submit(
             &mut self,
             texture: &ID3D11Texture2D,
             pts_hns: i64,
             duration_hns: i64,
             force_key: bool,
+            patience: Duration,
+            sink: &mut impl FnMut(Vec<u8>, i64, i64, bool),
         ) -> RResult<bool> {
+            if !self.wait_until_ready(patience, sink)? {
+                return Ok(false);
+            }
             unsafe {
-                if self.async_mode {
-                    // Async MFTs must be driven by METransformNeedInput.
-                    self.pump_events(true)?;
-                    if self.pending_input == 0 {
-                        return Ok(false); // encoder is saturated
-                    }
-                    self.pending_input -= 1;
-                }
-
                 let buffer = MFCreateDXGISurfaceBuffer(
                     &ID3D11Texture2D::IID,
                     texture,
@@ -1925,6 +1923,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     let _ = sample.SetUINT32(&MFSampleExtension_CleanPoint, 1);
                 }
 
+                self.ledger.take_input();
                 match self.transform.ProcessInput(0, &sample, 0) {
                     Ok(()) => Ok(true),
                     Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(false),
@@ -1933,35 +1932,67 @@ float4 PSMain(VSOut i) : SV_Target {
             }
         }
 
-        /// Drains every ready access unit into `sink`.
-        pub fn drain(&mut self, mut sink: impl FnMut(Vec<u8>, i64, i64, bool)) -> RResult<()> {
-            unsafe {
-                if self.async_mode {
-                    // An async MFT only produces output in response to a
-                    // `METransformHaveOutput` event. Calling `ProcessOutput`
-                    // without one makes some drivers (NVENC / AMF / QSV) return
-                    // `E_UNEXPECTED`, which used to surface as
-                    // "Catastrophic failure" in the log.
-                    if self.pending_output == 0 {
-                        self.pump_events(false)?;
-                    }
-                    while self.pending_output > 0 {
-                        self.pending_output -= 1;
-                        match self.process_output(&mut sink) {
-                            Ok(true) => {}
-                            Ok(false) => break,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    return Ok(());
+        /// Whether the encoder wants a frame, waiting up to `patience` for it.
+        fn wait_until_ready(
+            &mut self,
+            patience: Duration,
+            sink: &mut impl FnMut(Vec<u8>, i64, i64, bool),
+        ) -> RResult<bool> {
+            if self.events.is_none() {
+                return Ok(true);
+            }
+            let deadline = Instant::now() + patience;
+            loop {
+                self.read_events()?;
+                match self.ledger.next_step() {
+                    Next::Submit => return Ok(true),
+                    Next::Collect => self.collect(sink)?,
+                    Next::Wait if Instant::now() >= deadline => return Ok(false),
+                    // `GetEvent` itself can only wait forever.
+                    Next::Wait => std::thread::sleep(Duration::from_millis(1)),
                 }
+            }
+        }
 
-                loop {
-                    match self.process_output(&mut sink) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(()),
-                        Err(e) => return Err(e),
+        /// Drains every ready access unit into `sink`.
+        pub fn drain(
+            &mut self,
+            sink: &mut impl FnMut(Vec<u8>, i64, i64, bool),
+        ) -> RResult<()> {
+            if self.events.is_some() {
+                self.read_events()?;
+                return self.collect(sink);
+            }
+            while unsafe { self.process_output(sink)? } {}
+            Ok(())
+        }
+
+        /// Collects the packets an asynchronous encoder has announced. Calling
+        /// `ProcessOutput` without such an announcement makes some drivers
+        /// (NVENC / AMF / QSV) return `E_UNEXPECTED`, which used to surface as
+        /// "Catastrophic failure" in the log.
+        fn collect(&mut self, sink: &mut impl FnMut(Vec<u8>, i64, i64, bool)) -> RResult<()> {
+            while self.ledger.take_output() {
+                if !unsafe { self.process_output(sink)? } {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        /// Notes every event that has arrived so far. Never waits.
+        fn read_events(&mut self) -> RResult<()> {
+            let Some(events) = &self.events else {
+                return Ok(());
+            };
+            loop {
+                match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(event) => {
+                        let kind = unsafe { event.GetType() }.unwrap_or(0);
+                        self.ledger.record(EncoderEvent::from_media_event(kind));
                     }
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                    Err(e) => return Err(hr(e)),
                 }
             }
         }
@@ -2028,50 +2059,6 @@ float4 PSMain(VSOut i) : SV_Target {
             Ok(true)
         }
 
-        /// Async MFT event pump.
-        ///
-        /// `block` waits for the first event and keeps going until the MFT
-        /// grants an input slot. Without `block` it drains everything already
-        /// queued, counting both input credits and pending outputs.
-        unsafe fn pump_events(&mut self, block: bool) -> RResult<()> {
-            let Some(gen) = self.events.clone() else {
-                self.pending_input = 1;
-                return Ok(());
-            };
-
-            let mut flags = if block {
-                0
-            } else {
-                MF_EVENT_FLAG_NO_WAIT.0
-            };
-            loop {
-                let evt = match gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(flags)) {
-                    Ok(e) => e,
-                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
-                    Err(e) if e.code() == MF_E_MULTIPLE_SUBSCRIBERS => return Ok(()),
-                    Err(e) => return Err(hr(e)),
-                };
-                let kind = evt.GetType().unwrap_or(0);
-                match me_transform_need_input_or(kind) {
-                    EventKind::NeedInput => {
-                        self.pending_input = self.pending_input.saturating_add(1);
-                        if block {
-                            return Ok(());
-                        }
-                    }
-                    EventKind::HaveOutput => {
-                        self.pending_output = self.pending_output.saturating_add(1);
-                    }
-                    EventKind::DrainComplete => return Ok(()),
-                    EventKind::Other => {}
-                }
-
-                // After the first (possibly blocking) event, consume the rest
-                // of the queue without waiting.
-                flags = MF_EVENT_FLAG_NO_WAIT.0;
-            }
-        }
-
         unsafe fn renegotiate_output(&mut self) -> RResult<()> {
             let available = self.transform.GetOutputAvailableType(0, 0).map_err(hr)?;
             self.transform.SetOutputType(0, &available, 0).map_err(hr)?;
@@ -2113,25 +2100,6 @@ float4 PSMain(VSOut i) : SV_Target {
                     .transform
                     .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             }
-        }
-    }
-
-    pub(super) enum EventKind {
-        NeedInput,
-        HaveOutput,
-        DrainComplete,
-        Other,
-    }
-
-    fn me_transform_need_input_or(kind: u32) -> EventKind {
-        const NEED_INPUT: u32 = 601; // METransformNeedInput
-        const HAVE_OUTPUT: u32 = 602; // METransformHaveOutput
-        const DRAIN_COMPLETE: u32 = 603; // METransformDrainComplete
-        match kind {
-            NEED_INPUT => EventKind::NeedInput,
-            HAVE_OUTPUT => EventKind::HaveOutput,
-            DRAIN_COMPLETE => EventKind::DrainComplete,
-            _ => EventKind::Other,
         }
     }
 
@@ -2457,6 +2425,18 @@ float4 PSMain(VSOut i) : SV_Target {
             let mut force_key = true;
             let mut was_gated = false;
             let mut last_texture: Option<ID3D11Texture2D> = None;
+            let ring = Arc::clone(&shared.ring);
+            let mut store = |payload: Vec<u8>, pts_hns, duration_hns, keyframe| {
+                ring.lock().push(EncodedPacket {
+                    track: TrackKind::Video,
+                    data: Arc::from(payload.into_boxed_slice()),
+                    pts_hns,
+                    duration_hns,
+                    keyframe,
+                    generation,
+                });
+            };
+
             // The current picture is not in the recording yet.
             let mut unrecorded = false;
 
@@ -2636,36 +2616,30 @@ float4 PSMain(VSOut i) : SV_Target {
                         let pts = clock.now_hns();
                         let encode_start = Instant::now();
 
-                        match encoder.submit(&conv.nv12, pts, frame_hns, force_key) {
-                            Ok(accepted) => {
+                        let accepted = encoder.submit(
+                            &conv.nv12,
+                            pts,
+                            frame_hns,
+                            force_key,
+                            frame_interval * 2,
+                            &mut store,
+                        );
+                        match accepted {
+                            Ok(true) => {
                                 force_key = false;
-                                let mut frames = shared.frames.lock();
-                                if accepted {
-                                    frames.recorded(encode_start, std::mem::take(&mut unrecorded));
-                                } else {
-                                    frames.dropped();
-                                }
+                                shared
+                                    .frames
+                                    .lock()
+                                    .recorded(encode_start, std::mem::take(&mut unrecorded));
                             }
+                            Ok(false) => shared.frames.lock().dropped(),
                             Err(e) => {
                                 log::warn!("[yascreenclipper] encoder submit failed: {e}");
                                 shared.frames.lock().dropped();
                             }
                         }
 
-                        let ring = Arc::clone(&shared.ring);
-                        let drain = encoder.drain(|payload, pts, dur, key| {
-                            let pkt = EncodedPacket {
-                                track: TrackKind::Video,
-                                data: Arc::from(payload.into_boxed_slice()),
-                                pts_hns: pts,
-                                duration_hns: dur,
-                                keyframe: key,
-                                generation,
-                            };
-                            ring.lock().push(pkt);
-                        });
-
-                        if let Err(e) = drain {
+                        if let Err(e) = encoder.drain(&mut store) {
                             log::warn!("[yascreenclipper] encoder drain failed: {e}");
                         }
 
