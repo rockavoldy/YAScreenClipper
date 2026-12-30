@@ -2015,7 +2015,7 @@ float4 PSMain(VSOut i) : SV_Target {
             let mut flags = if block {
                 0
             } else {
-                MF_EVENT_FLAG_NO_WAIT.0 as u32
+                MF_EVENT_FLAG_NO_WAIT.0
             };
             loop {
                 let evt = match gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(flags)) {
@@ -2041,7 +2041,7 @@ float4 PSMain(VSOut i) : SV_Target {
 
                 // After the first (possibly blocking) event, consume the rest
                 // of the queue without waiting.
-                flags = MF_EVENT_FLAG_NO_WAIT.0 as u32;
+                flags = MF_EVENT_FLAG_NO_WAIT.0;
             }
         }
 

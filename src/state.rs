@@ -11,12 +11,11 @@
 //! old hotkey live, a settings save must be all-or-nothing, and privacy mode
 //! must refuse a flush of desktop footage). Do not "simplify" them.
 //!
-//! The one structural change is the removal of the event bus. `EVT_CLIP_SAVED`
-//! used to drive *both* the gallery insert and the toast in `App.tsx`; with no
-//! listener indirection left, [`SaveOutcome`] is returned to the caller, which
-//! updates the clip list and raises the toast itself.
+//! The one structural change is the removal of the event bus: a save returns its
+//! result to the caller, and the [`Controller`](crate::controller::Controller)
+//! decides what to show.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,9 +23,9 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use serde::{Deserialize, Serialize};
 
-use crate::clipmeta::{ClipMetaEntry, ClipMetaStore};
+use crate::clipmeta::ClipMetaStore;
 use crate::foreground::{foreground_app, foreground_exe, ForegroundApp};
-use crate::media::library::{self, ClipMetadata};
+use crate::media::library;
 use crate::media::recorder::{
     enumerate_monitors, CaptureEngine, ClipWriteResult, Codec, EngineStats, MonitorInfo,
     RateControl, RecorderConfig, RecorderError,
@@ -56,12 +55,12 @@ pub struct AppState {
     pub settings_problem: Option<String>,
     /// Whether ECO wants the short buffer right now, as decided by its loop.
     eco_active: AtomicBool,
-    /// Favourites + custom tags, persisted to `clip_meta.json` in AppData.
-    pub clip_meta: Mutex<ClipMetaStore>,
+    /// Favourites, which automatic clean-up must not delete.
+    clip_meta: ClipMetaStore,
     /// Guards against two `Alt+C` flushes racing each other. `try_lock` is the
     /// point: if a flush is already running the second press is rejected with
     /// "Save replay already in progress" instead of doubling encoder work.
-    pub flush_lock: Arc<parking_lot::Mutex<()>>,
+    pub flush_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -88,8 +87,8 @@ impl AppState {
             store,
             settings_problem: problem,
             eco_active: AtomicBool::new(false),
-            clip_meta: Mutex::new(clip_meta),
-            flush_lock: Arc::new(parking_lot::Mutex::new(())),
+            clip_meta,
+            flush_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -219,9 +218,8 @@ impl AppState {
     pub fn save_instant_replay(
         &self,
         max_seconds: Option<f32>,
-        trigger: SaveTrigger,
         game_override: Option<String>,
-    ) -> Result<SaveOutcome, SaveError> {
+    ) -> Result<ClipWriteResult, SaveError> {
         let folder = {
             let settings = self.settings.read();
             match game_override {
@@ -236,92 +234,22 @@ impl AppState {
 
         // Per-game organisation: route the flush into output_dir/<game>/. The
         // subfolder is recomputed on every save so it can never go stale.
-        self.engine.set_output_subfolder(folder.clone());
+        self.engine.set_output_subfolder(folder);
 
-        let result: ClipWriteResult = self.engine.flush_to_disk(max_seconds)?;
-
-        let path = PathBuf::from(&result.path);
-        let thumbnail = library::extract_thumbnail(
-            &path,
-            (result.duration_seconds * 0.35).clamp(0.2, 6.0),
-        )
-        .ok();
-
-        let now = chrono::Utc::now().timestamp_millis();
-        let clip = ClipMetadata {
-            id: format!("{}-{now}", result.file_name),
-            path: result.path.clone(),
-            file_name: result.file_name.clone(),
-            title: result.file_name.trim_end_matches(".mp4").replace('_', " "),
-            duration_seconds: result.duration_seconds,
-            size_bytes: result.size_bytes,
-            created_unix_ms: now,
-            width: result.width,
-            height: result.height,
-            fps: result.fps,
-            has_audio: result.has_audio,
-            game: folder,
-            thumbnail,
-            favorite: false,
-            tags: Vec::new(),
-        };
-
+        let clip = self.engine.flush_to_disk(max_seconds)?;
         log::info!(
             "[yascreenclipper] saved {} ({:.1}s, {:.1} MB) in {:.1} ms",
             clip.file_name,
             clip.duration_seconds,
             clip.size_bytes as f32 / 1_048_576.0,
-            result.flush_ms
+            clip.flush_ms
         );
-
-        Ok(SaveOutcome {
-            clip,
-            flush_ms: result.flush_ms,
-            trigger,
-        })
+        Ok(clip)
     }
 
     // -----------------------------------------------------------------------
-    // Library
+    // Clean-up
     // -----------------------------------------------------------------------
-
-    /// Scans the output folder, folding in favourites + tags from the sidecar.
-    /// Blocking: probes uncached files through Media Foundation.
-    pub fn recorded_clips(&self, with_thumbnails: bool) -> Result<Vec<ClipMetadata>, String> {
-        let dir = self.output_dir();
-        let mut clips = library::scan_directory(&dir, with_thumbnails)
-            .map_err(|e| e.to_string())?;
-        self.clip_meta.lock().merge_into(&mut clips);
-        Ok(clips)
-    }
-
-    pub fn delete_clip(&self, path: &str) -> Result<(), String> {
-        library::delete_clip(Path::new(path)).map_err(|e| e.to_string())
-    }
-
-    /// Deletes several clips at once. Returns how many were actually removed.
-    pub fn delete_clips(&self, paths: &[String]) -> u32 {
-        let mut deleted = 0u32;
-        for p in paths {
-            if library::delete_clip(Path::new(p)).is_ok() {
-                deleted += 1;
-            }
-        }
-        deleted
-    }
-
-    /// Removes every recorded clip from the output folder. Blocking.
-    pub fn delete_all_clips(&self) -> Result<u32, String> {
-        let dir = self.output_dir();
-        let clips = library::scan_directory(&dir, false).map_err(|e| e.to_string())?;
-        let mut deleted = 0u32;
-        for c in &clips {
-            if library::delete_clip(Path::new(&c.path)).is_ok() {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
-    }
 
     /// Deletes clips older than `days`. Blocking.
     ///
@@ -333,8 +261,6 @@ impl AppState {
     }
 
     fn delete_clips_before(&self, cutoff_unix_ms: i64) -> Result<u32, String> {
-        // Unknown favourites mean nothing is safe to delete.
-        let favorites = self.clip_meta.lock().favorite_file_names()?;
         let dir = self.output_dir();
         if !dir.exists() {
             return Ok(0);
@@ -343,68 +269,12 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         let mut deleted = 0u32;
         for path in old {
-            let is_favorite = path
-                .file_name()
-                .is_some_and(|name| favorites.contains(&name.to_string_lossy().to_lowercase()));
-            if !is_favorite && library::delete_clip(&path).is_ok() {
+            // Unknown favourites mean nothing is safe to delete.
+            if !self.clip_meta.is_favorite(&path)? && library::delete_clip(&path).is_ok() {
                 deleted += 1;
             }
         }
         Ok(deleted)
-    }
-
-    pub fn rename_clip(&self, path: &str, new_name: &str) -> Result<String, String> {
-        let src = PathBuf::from(path);
-        let sanitized: String = new_name
-            .chars()
-            .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-            .collect();
-        let name = if sanitized.to_ascii_lowercase().ends_with(".mp4") {
-            sanitized
-        } else {
-            format!("{sanitized}.mp4")
-        };
-        let dest = src
-            .parent()
-            .ok_or_else(|| "clip has no parent directory".to_string())?
-            .join(name);
-        std::fs::rename(&src, &dest).map_err(|e| e.to_string())?;
-        // Keep favourites/tags attached across the rename: the sidecar is keyed
-        // by path, so the entry moves to the new path.
-        self.clip_meta
-            .lock()
-            .migrate(&src.to_string_lossy(), &dest.to_string_lossy());
-        Ok(dest.to_string_lossy().to_string())
-    }
-
-    // -----------------------------------------------------------------------
-    // Clip metadata (favourites + tags)
-    // -----------------------------------------------------------------------
-
-    pub fn set_clip_favorite(&self, path: &str, favorite: bool) -> Result<ClipMetaEntry, String> {
-        if !Path::new(path).exists() {
-            return Err(format!("clip not found: {path}"));
-        }
-        self.clip_meta.lock().set_favorite(path, favorite)
-    }
-
-    pub fn set_clip_tags(&self, path: &str, tags: Vec<String>) -> Result<ClipMetaEntry, String> {
-        if !Path::new(path).exists() {
-            return Err(format!("clip not found: {path}"));
-        }
-        self.clip_meta.lock().set_tags(path, tags)
-    }
-
-    pub fn set_clips_favorite(&self, paths: &[String], favorite: bool) -> u32 {
-        self.clip_meta.lock().set_favorite_many(paths, favorite)
-    }
-
-    pub fn add_clips_tag(&self, paths: &[String], tag: &str) -> u32 {
-        self.clip_meta.lock().add_tag_many(paths, tag)
-    }
-
-    pub fn remove_clips_tag(&self, paths: &[String], tag: &str) -> u32 {
-        self.clip_meta.lock().remove_tag_many(paths, tag)
     }
 
     // -----------------------------------------------------------------------
@@ -614,17 +484,10 @@ impl Default for AppState {
 }
 
 // ---------------------------------------------------------------------------
-// Save result
+// Saves
 // ---------------------------------------------------------------------------
 
-/// Who asked for the save. Replaces the `triggered_by` string + `open_trimmer`
-/// bool pair from the event payload.
-///
-/// `OpenTrimmer` was decided in Rust because the hotkey path must never raise
-/// the deck mid-game. With the trimmer deferred there is nothing to open, so
-/// that field is gone on purpose rather than half-ported: the view always
-/// reports the result on the status line (plus a native notification), and
-/// raises the window only when [`safe_to_raise`] allows it.
+/// Who asked for the save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveTrigger {
     Ui,
@@ -655,14 +518,6 @@ pub enum SaveError {
     Privacy(String),
     #[error(transparent)]
     Engine(#[from] RecorderError),
-}
-
-/// A finished save, returned to the caller instead of emitted as an event.
-#[derive(Debug, Clone)]
-pub struct SaveOutcome {
-    pub clip: ClipMetadata,
-    pub flush_ms: f32,
-    pub trigger: SaveTrigger,
 }
 
 // ---------------------------------------------------------------------------
@@ -955,6 +810,7 @@ pub fn safe_to_raise_for(focused_exe: Option<&str>) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::path::Path;
     use crate::platform::hotkeys::recorder::Recorder;
     use crate::policy::eco::ECO_BUFFER_SECONDS;
 
@@ -1325,7 +1181,7 @@ pub(crate) mod tests {
         // `game_override` bypasses the privacy check, so this reaches the
         // engine itself: an idle engine has no ring and must fail cleanly.
         let err = state
-            .save_instant_replay(None, SaveTrigger::Ui, Some("cs2.exe".into()))
+            .save_instant_replay(None, Some("cs2.exe".into()))
             .expect_err("idle engine cannot flush");
         assert!(matches!(err, SaveError::Engine(RecorderError::NotRunning)), "{err}");
     }
@@ -1519,7 +1375,7 @@ pub(crate) mod tests {
 
     #[test]
     fn retention_only_deletes_generated_clips_that_are_not_favourites() {
-        let (state, dir) = temp_state("retention");
+        let (_, dir) = temp_state("retention");
         let game = dir.join("clips").join("cs2");
         std::fs::create_dir_all(&game).unwrap();
         let file = |name: &str| {
@@ -1531,9 +1387,11 @@ pub(crate) mod tests {
         let renamed = file("ace on mirage.mp4");
         let favorite = file(OLD_FAVORITE);
         let clip = file(OLD_CLIP);
-        state
-            .set_clip_favorite(&favorite.to_string_lossy(), true)
-            .unwrap();
+        let meta = serde_json::json!({
+            "entries": { favorite.to_string_lossy(): { "favorite": true } }
+        });
+        std::fs::write(dir.join("clip_meta.json"), meta.to_string()).unwrap();
+        let state = open_in(&dir);
 
         // Too new to touch.
         assert_eq!(state.cleanup_old_clips(7), Ok(0));

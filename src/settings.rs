@@ -1,6 +1,6 @@
 //! User settings. Stored as a single JSON file next to the executable's
-//! app-data folder. No cloud, no account, no telemetry - YAScreenClipper never opens
-//! an outbound socket.
+//! app-data folder. No cloud, no account, no telemetry: the only network request
+//! is the update check, and only when the user asks for it.
 
 use std::path::{Path, PathBuf};
 

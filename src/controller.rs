@@ -18,14 +18,14 @@ use std::sync::Arc;
 
 use crate::foreground::ForegroundApp;
 use crate::format;
-use crate::media::recorder::{EngineStats, RecorderError};
+use crate::media::recorder::{ClipWriteResult, EngineStats, RecorderError};
 use crate::platform::gamepad::GamepadButton;
 use crate::platform::hotkeys::{self, HotkeyAction, Registered};
 use crate::platform::update::{self, UpdateCheck};
 use crate::policy::game::remember_app;
 use crate::power::PowerState;
 use crate::settings::Settings;
-use crate::state::{AppState, SaveError, SaveOutcome, SaveTrigger, SettingsPatch};
+use crate::state::{AppState, SaveError, SaveTrigger, SettingsPatch};
 
 /// Auto-saves flush this much of the ring.
 const AUTOSAVE_SECONDS: f32 = 30.0;
@@ -95,9 +95,8 @@ pub enum Effect {
     /// Run this off the UI thread, then hand the result to
     /// [`Controller::finish`].
     Run(Job),
+    /// Show the window and bring it to the front.
     ShowWindow,
-    /// Bring the window to the front without unhiding it.
-    ActivateWindow,
     SetTopmost(bool),
     /// Open the folder in Explorer, creating it if needed.
     OpenFolder(PathBuf),
@@ -106,7 +105,9 @@ pub enum Effect {
         duration_seconds: f32,
         trigger: SaveTrigger,
     },
-    ToastSaveBlocked(String),
+    /// For what the user must know even while the window is hidden.
+    ToastProblem(String),
+    PlaySaveSound,
     Quit,
 }
 
@@ -148,7 +149,7 @@ enum Outcome {
     Restarted(Result<EngineStats, String>),
     Saved {
         request: SaveRequest,
-        result: Result<SaveOutcome, SaveError>,
+        result: Result<ClipWriteResult, SaveError>,
         safe_to_raise: bool,
         stats: EngineStats,
     },
@@ -167,11 +168,7 @@ impl Job {
             Work::Disarm => Outcome::Disarmed(state.stop_replay_buffer()),
             Work::Restart => Outcome::Restarted(state.restart_replay_buffer()),
             Work::Save(request) => Outcome::Saved {
-                result: state.save_instant_replay(
-                    request.max_seconds,
-                    request.trigger,
-                    request.game.clone(),
-                ),
+                result: state.save_instant_replay(request.max_seconds, request.game.clone()),
                 safe_to_raise: crate::state::safe_to_raise(),
                 stats: state.engine_stats(),
                 request,
@@ -377,7 +374,9 @@ impl Controller {
                 self.on_update_checked(result);
                 return effects;
             }
-            Outcome::Armed { at_launch, result } => self.on_armed(at_launch, result),
+            Outcome::Armed { at_launch, result } => {
+                effects.extend(self.on_armed(at_launch, result));
+            }
             Outcome::Disarmed(stats) => {
                 self.snapshot.stats = stats;
                 self.info("Buffer disarmed", "Nothing is being recorded.");
@@ -394,7 +393,7 @@ impl Controller {
             } => {
                 self.snapshot.stats = stats;
                 match result {
-                    Ok(outcome) => effects = self.on_saved(request, outcome, safe_to_raise),
+                    Ok(clip) => effects = self.on_saved(request, clip, safe_to_raise),
                     Err(e) => effects.extend(self.on_save_failed(request.trigger, e)),
                 }
             }
@@ -409,7 +408,11 @@ impl Controller {
         effects
     }
 
-    fn on_armed(&mut self, at_launch: bool, result: Result<EngineStats, String>) {
+    fn on_armed(
+        &mut self,
+        at_launch: bool,
+        result: Result<EngineStats, String>,
+    ) -> Option<Effect> {
         match result {
             Ok(stats) => {
                 // Not left to the next 250 ms tick: that makes the button feel
@@ -423,10 +426,14 @@ impl Controller {
             }
             Err(e) if at_launch => {
                 log::warn!("[yascreenclipper] could not arm at launch: {e}");
+                // The window may be hidden, and the user expects a recording.
+                let toast = format!("Nothing is being recorded: {e}");
                 self.startup_problem("Could not arm the buffer", e);
+                return Some(Effect::ToastProblem(toast));
             }
             Err(e) => self.error("Could not arm the buffer", &e),
         }
+        None
     }
 
     fn on_restarted(&mut self, result: Result<EngineStats, String>) {
@@ -450,10 +457,9 @@ impl Controller {
     fn on_saved(
         &mut self,
         request: SaveRequest,
-        outcome: SaveOutcome,
+        clip: ClipWriteResult,
         safe_to_raise: bool,
     ) -> Vec<Effect> {
-        let clip = outcome.clip;
         let body = match request.game {
             Some(game) => format!("{game} — last {AUTOSAVE_SECONDS:.0} s saved"),
             None => format!(
@@ -463,15 +469,18 @@ impl Controller {
                 format::bytes(clip.size_bytes)
             ),
         };
-        self.set_status(Tone::Ok, &format!("Saved · {:.0} ms", outcome.flush_ms), &body);
+        self.set_status(Tone::Ok, &format!("Saved · {:.0} ms", clip.flush_ms), &body);
 
         let mut effects = vec![Effect::ToastSaved {
             file_name: clip.file_name,
             duration_seconds: clip.duration_seconds,
             trigger: request.trigger,
         }];
+        if self.snapshot.settings.play_save_sound {
+            effects.push(Effect::PlaySaveSound);
+        }
         if request.raise && safe_to_raise {
-            effects.push(Effect::ActivateWindow);
+            effects.push(Effect::ShowWindow);
         }
         effects
     }
@@ -493,7 +502,7 @@ impl Controller {
             (Privacy(_), _) => {
                 // The refusal says what to do about it, so show it as it is.
                 self.error("Nothing saved", &message);
-                return Some(Effect::ToastSaveBlocked(message));
+                return Some(Effect::ToastProblem(message));
             }
             (Engine(_), _) => self.error("Save failed", &message),
         }
@@ -553,6 +562,12 @@ impl Controller {
                 ..Default::default()
             },
         })
+    }
+
+    /// Whether controller buttons matter right now: one is bound, or could be
+    /// the next binding.
+    pub fn needs_gamepad(&self) -> bool {
+        self.snapshot.recording_hotkey.is_some() || self.hotkeys.uses_gamepad()
     }
 
     /// A global hotkey fired. `id` is the OS registration.
@@ -653,7 +668,6 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::library::ClipMetadata;
     use crate::platform::hotkeys::recorder::Recorder;
     use crate::state::tests::{break_saving, hotkeys, temp_state};
 
@@ -724,26 +738,16 @@ mod tests {
             let Work::Save(request) = work else {
                 panic!("expected a save, got {work:?}");
             };
-            let result = result.map(|()| SaveOutcome {
-                clip: ClipMetadata {
-                    id: String::new(),
-                    path: String::new(),
-                    file_name: "clip.mp4".into(),
-                    title: String::new(),
-                    duration_seconds: 65.0,
-                    size_bytes: 2 * 1024 * 1024,
-                    created_unix_ms: 0,
-                    width: 0,
-                    height: 0,
-                    fps: 60,
-                    has_audio: true,
-                    game: None,
-                    thumbnail: None,
-                    favorite: false,
-                    tags: Vec::new(),
-                },
+            let result = result.map(|()| ClipWriteResult {
+                path: String::new(),
+                file_name: "clip.mp4".into(),
+                duration_seconds: 65.0,
+                size_bytes: 2 * 1024 * 1024,
                 flush_ms: 12.0,
-                trigger: request.trigger,
+                width: 0,
+                height: 0,
+                fps: 60,
+                has_audio: true,
             });
             let stats = self.state.engine_stats();
             self.finish(Done(Outcome::Saved {
@@ -867,9 +871,8 @@ mod tests {
         let mut c = armed("restart-after");
         let save = job(c.handle(Intent::SaveReplay));
         assert!(c.change_settings(bitrate(5_000)).is_empty());
-        let mut effects = c.saved(save, false, Ok(()));
-        assert_eq!(job(effects.split_off(1)), Work::Restart);
-        assert!(matches!(effects[..], [Effect::ToastSaved { .. }]));
+        let restart = c.saved(save, false, Ok(())).pop().unwrap();
+        assert_eq!(job(vec![restart]), Work::Restart);
         c.restarted(Ok(()));
 
         // Arming may have read the old settings already.
@@ -953,8 +956,11 @@ mod tests {
         c.armed_with(true, Ok(()));
         assert_eq!(title(&c), "Hotkey unavailable");
 
+        // A failure is added to it, and also shown outside of the window, which
+        // may be hidden.
         job(c.arm_at_launch());
-        c.armed_with(true, Err("No encoder."));
+        let effects = c.armed_with(true, Err("No encoder."));
+        assert!(matches!(effects[..], [Effect::ToastProblem(_)]));
         assert_eq!(title(&c), "Problems at startup");
         assert_eq!(body(&c), "Alt+C is taken. No encoder.");
     }
@@ -988,11 +994,23 @@ mod tests {
 
                 let effects = c.saved(work, safe, Ok(()));
                 assert!(matches!(effects[0], Effect::ToastSaved { .. }), "{intent:?}");
-                let raised = matches!(effects[1..], [Effect::ActivateWindow]);
+                let raised = effects.iter().any(|e| matches!(e, Effect::ShowWindow));
                 assert_eq!(raised, may_raise && safe, "{intent:?}");
                 assert_eq!(title(&c), "Saved · 12 ms");
                 assert_eq!(body(&c), "clip.mp4 · 1:05 · 2.0 MB");
             }
+        }
+    }
+
+    #[test]
+    fn the_save_sound_follows_its_setting() {
+        for wanted in [true, false] {
+            let mut c = armed("sound");
+            c.snapshot.settings.play_save_sound = wanted;
+            let work = job(c.handle(Intent::SaveReplay));
+            let effects = c.saved(work, false, Ok(()));
+            let played = effects.iter().any(|e| matches!(e, Effect::PlaySaveSound));
+            assert_eq!(played, wanted);
         }
     }
 
@@ -1025,7 +1043,7 @@ mod tests {
             let effects = c.saved(job(request), true, Err(error));
             assert_eq!((title(&c), body(&c)), (expected_title, expected_body), "{what}");
             assert_eq!(
-                matches!(effects[..], [Effect::ToastSaveBlocked(_)]),
+                matches!(effects[..], [Effect::ToastProblem(_)]),
                 toast,
                 "{what}"
             );
@@ -1093,6 +1111,23 @@ mod tests {
             work_of(c.on_gamepad_button(GamepadButton::SOUTH)),
             Some(Work::Save(_))
         ));
+    }
+
+    #[test]
+    fn controllers_are_only_polled_while_one_can_matter() {
+        let mut c = controller("gamepad");
+        assert!(!c.needs_gamepad());
+        c.begin_hotkey_capture(HotkeyAction::Save);
+        assert!(c.needs_gamepad(), "the next press may be a button");
+        c.cancel_hotkey_capture();
+        assert!(!c.needs_gamepad());
+
+        c.begin_hotkey_capture(HotkeyAction::Toggle);
+        c.on_gamepad_button(GamepadButton::START);
+        assert!(c.needs_gamepad(), "bound to a button now");
+        c.begin_hotkey_capture(HotkeyAction::Toggle);
+        c.record_binding("Alt+Shift+C".into());
+        assert!(!c.needs_gamepad());
     }
 
     #[test]

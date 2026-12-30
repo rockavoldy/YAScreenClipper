@@ -217,7 +217,9 @@ pub fn dither_fs_rgb(frame: &[u8], w: u32, h: u32, palette: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let colors: Vec<[f32; 3]> = palette
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .take(256)
         .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
         .collect();
@@ -252,7 +254,9 @@ pub fn dither_fs_quant(
         return Vec::new();
     }
     let colors: Vec<[f32; 3]> = palette
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .take(256)
         .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
         .collect();
@@ -263,7 +267,7 @@ pub fn dither_fs_quant(
             b.clamp(0.0, 255.0) as u8,
             255,
         ];
-        quant.index_of(&rgba) as usize
+        quant.index_of(&rgba)
     })
 }
 
@@ -410,6 +414,7 @@ mod imp {
     /// per target timestamp and handing each to `sink`. Returns how many were
     /// decoded. The increment only happens after a *successful* decode, so a
     /// bad sample can never silently drop a frame.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn collect_frames(
         reader: &IMFSourceReader,
         targets: &[f32],
@@ -506,7 +511,7 @@ mod imp {
                 out_w,
                 out_h,
                 &mut |frame| {
-                    if palette_count % stride as u32 == 0
+                    if palette_count.is_multiple_of(stride as u32)
                         && pool.len() + frame_bytes <= PALETTE_POOL_BYTES
                     {
                         pool.extend_from_slice(&frame);
@@ -722,7 +727,7 @@ mod tests {
         let src: Vec<u8> = (0..(4 * 4 * 3)).map(|i| if i % 3 == 0 { 255 } else { 0 }).collect();
         let out = resize_bilinear_rgb(&src, 4, 4, 2, 2);
         assert_eq!(out.len(), 2 * 2 * 3);
-        for px in out.chunks_exact(3) {
+        for px in out.as_chunks::<3>().0 {
             assert_eq!(px, &[255, 0, 0]);
         }
     }
@@ -733,16 +738,9 @@ mod tests {
         // column must be a blend, not a hard step.
         let mut src = vec![0u8; 4 * 2 * 3];
         for y in 0..2 {
-            for c in 0..3 {
-                src[(y * 4 + 0) * 3 + c] = 0; // left
-                src[(y * 4 + 1) * 3 + c] = 0;
-                src[(y * 4 + 2) * 3 + c] = 0;
-                src[(y * 4 + 3) * 3 + c] = 0;
+            for (x, channel) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+                src[(y * 4 + x) * 3 + channel] = 255;
             }
-            src[(y * 4 + 0) * 3 + 0] = 255;
-            src[(y * 4 + 1) * 3 + 0] = 255;
-            src[(y * 4 + 3) * 3 + 1] = 255;
-            src[(y * 4 + 2) * 3 + 1] = 255;
         }
         // 4 wide -> 3 wide; pixel 1 (middle) must sit between red and green.
         let out = resize_bilinear_rgb(&src, 4, 2, 3, 2);

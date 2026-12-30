@@ -5,9 +5,9 @@
 //! corrupt `settings.json` can never leave an unwanted autostart behind, and a
 //! user who removed the entry by hand gets it back if the setting says so.
 //!
-//! The value name and payload match what `tauri-plugin-autostart` wrote, so an
-//! existing install keeps its Run entry across the migration instead of
-//! accumulating a second one.
+//! The value name matches what `tauri-plugin-autostart` wrote, so an existing
+//! install keeps its Run entry across the migration instead of accumulating a
+//! second one. An entry with an older command line is updated.
 
 /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -16,11 +16,18 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// what the old Tauri plugin wrote.
 pub const VALUE_NAME: &str = "YAScreenClipper";
 
+/// Passed by the Run entry, so that signing in does not open a window.
+pub const HIDDEN_FLAG: &str = "--hidden";
+
 /// The exact command line the Run entry should hold. Quoted because the
-/// install path may contain spaces; no CLI args, since the app always starts
-/// hidden-in-tray behaviour itself.
+/// install path may contain spaces.
 pub fn launch_command(exe: &std::path::Path) -> String {
-    format!("\"{}\"", exe.display())
+    format!("\"{}\" {HIDDEN_FLAG}", exe.display())
+}
+
+/// Whether this process was started by the Run entry.
+pub fn started_hidden() -> bool {
+    std::env::args_os().any(|arg| arg == HIDDEN_FLAG)
 }
 
 /// Reads the current Run entry, if any.
@@ -73,8 +80,10 @@ pub fn current() -> Option<String> {
         }
         // REG_SZ is UTF-16LE with a trailing NUL.
         let units: Vec<u16> = buf
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&unit| u16::from_le_bytes(unit))
             .take_while(|&c| c != 0)
             .collect();
         Some(String::from_utf16_lossy(&units))
@@ -186,7 +195,7 @@ mod tests {
         let exe = std::path::Path::new(r"C:\Program Files\YAScreenClipper\yascreenclipper.exe");
         assert_eq!(
             launch_command(exe),
-            "\"C:\\Program Files\\YAScreenClipper\\yascreenclipper.exe\""
+            "\"C:\\Program Files\\YAScreenClipper\\yascreenclipper.exe\" --hidden"
         );
     }
 }

@@ -48,6 +48,7 @@ pub mod clipmeta;
 pub mod controller;
 pub mod foreground;
 pub mod format;
+pub mod logging;
 pub mod media;
 pub mod platform;
 pub mod policy;

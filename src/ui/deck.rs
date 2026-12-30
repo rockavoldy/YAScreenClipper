@@ -33,7 +33,7 @@ use crate::ui::capture_card as capture;
 use crate::ui::theme::Palette;
 
 /// Which full-window view is showing. Settings replaces the deck rather than
-/// scrolling below it, so a long settings page never buries the clip library.
+/// scrolling below it, so a long settings page never buries the capture controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Deck,

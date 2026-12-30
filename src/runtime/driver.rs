@@ -8,14 +8,20 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use gpui_kit::{App, AppContext as _, AsyncApp, Entity, Global, Task, WeakEntity};
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, AsyncApp, Entity, Global, Task, WeakEntity};
 
 use crate::controller::{Controller, Effect, Job};
-use crate::platform::{notify, win32};
+use crate::platform::{notify, sound, win32};
 
-/// The deck's window handle, set once it is open. GPUI cannot hide, raise or
-/// pin a window itself.
-pub struct MainWindow(pub isize);
+/// The deck's window, set once it is open. GPUI cannot hide a window or keep it
+/// on top, so that takes the native handle.
+pub struct MainWindow {
+    pub hwnd: isize,
+    pub handle: AnyWindowHandle,
+    /// Opened hidden and not shown since. GPUI has yet to give such a window its
+    /// size and position.
+    pub never_shown: bool,
+}
 
 impl Global for MainWindow {}
 
@@ -61,16 +67,12 @@ fn ask_and_perform(
         cx.notify();
         ask(controller)
     });
-    let hwnd = cx.try_global::<MainWindow>().map_or(0, |window| window.0);
+    let hwnd = cx.try_global::<MainWindow>().map_or(0, |window| window.hwnd);
     let mut jobs = Vec::new();
     for effect in effects {
         match effect {
             Effect::Run(job) => jobs.push(job),
-            Effect::ShowWindow => win32::defer(cx, move || {
-                win32::set_visible(hwnd, true);
-                win32::activate(hwnd);
-            }),
-            Effect::ActivateWindow => win32::defer(cx, move || win32::activate(hwnd)),
+            Effect::ShowWindow => show_window(cx),
             Effect::SetTopmost(on) => win32::defer(cx, move || win32::set_topmost(hwnd, on)),
             Effect::OpenFolder(dir) => open_folder(controller.downgrade(), dir, cx),
             Effect::ToastSaved {
@@ -78,11 +80,32 @@ fn ask_and_perform(
                 duration_seconds,
                 trigger,
             } => notify::clip_saved(&file_name, duration_seconds, trigger.as_str()),
-            Effect::ToastSaveBlocked(message) => notify::save_blocked(&message),
+            Effect::ToastProblem(message) => notify::problem(&message),
+            Effect::PlaySaveSound => cx.background_spawn(async { sound::clip_saved() }).detach(),
             Effect::Quit => cx.quit(),
         }
     }
     jobs
+}
+
+fn show_window(cx: &mut App) {
+    let Some(&MainWindow {
+        hwnd,
+        handle,
+        never_shown,
+    }) = cx.try_global::<MainWindow>()
+    else {
+        return;
+    };
+    if never_shown
+        && handle
+            .update(cx, |_, window, _cx| window.activate_window())
+            .is_ok()
+    {
+        cx.global_mut::<MainWindow>().never_shown = false;
+        return;
+    }
+    win32::defer(cx, move || win32::show(hwnd));
 }
 
 fn open_folder(controller: WeakEntity<Controller>, dir: PathBuf, cx: &mut App) {

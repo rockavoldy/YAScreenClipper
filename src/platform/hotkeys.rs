@@ -516,6 +516,13 @@ impl Registered {
         }
     }
 
+    /// Whether any action waits for a gamepad button.
+    pub fn uses_gamepad(&self) -> bool {
+        [self.save, self.toggle]
+            .iter()
+            .any(|slot| matches!(slot.binding, Binding::Gamepad(_)))
+    }
+
     /// Which action a gamepad button maps to, if any.
     pub fn action_for_button(&self, button: GamepadButton) -> Option<HotkeyAction> {
         if self.save.binding == Binding::Gamepad(button) {

@@ -24,6 +24,7 @@ use crate::platform::instance::{self, Instance};
 use crate::platform::tray::{self, Tray, TrayAction};
 use crate::platform::{autostart, win32};
 use crate::runtime::driver::{dispatch, MainWindow};
+use crate::settings::Settings;
 use crate::state::AppState;
 use crate::ui::deck::Deck;
 
@@ -37,16 +38,18 @@ struct Startup {
     instance: Instance,
     tray: Option<Tray>,
     tray_actions: Receiver<TrayAction>,
+    hidden: bool,
 }
 
 pub fn run() {
-    init_logging();
+    crate::logging::init(Settings::config_path().with_file_name("yascreenclipper.log"));
 
     // Before anything that reads or writes the settings: a second copy must
     // leave them alone.
     let Some(instance) = instance::claim() else {
         return;
     };
+    log::info!("[yascreenclipper] version {} started", env!("CARGO_PKG_VERSION"));
 
     let state = Arc::new(AppState::new());
 
@@ -72,6 +75,12 @@ pub fn run() {
         // buttons and the tray menu still work, and the user can rebind.
         let (hotkeys, hotkey_problem) =
             Registered::install(&settings.hotkey_save, &settings.hotkey_toggle);
+        // Windows started the app, not the user, so stay out of the way. Unless
+        // there is something to show, or no tray icon to open the window with.
+        let hidden = autostart::started_hidden()
+            && tray.is_some()
+            && state.settings_problem.is_none()
+            && hotkey_problem.is_none();
         let controller = cx.new(|_| {
             let mut controller =
                 Controller::new(Arc::clone(&state), hotkeys, autostart::set_enabled);
@@ -87,6 +96,7 @@ pub fn run() {
             instance,
             tray,
             tray_actions,
+            hidden,
         };
 
         // ------------------------------------------------------------------
@@ -108,6 +118,8 @@ pub fn run() {
                 cx,
             ))),
             window_min_size: Some(size(px(640.0), px(320.0))),
+            show: !hidden,
+            focus: !hidden,
             ..Default::default()
         };
 
@@ -144,6 +156,7 @@ fn on_deck_opened(
         instance,
         tray,
         tray_actions,
+        hidden,
     } = startup;
 
     let hwnd = window_handle
@@ -151,7 +164,11 @@ fn on_deck_opened(
         .ok()
         .flatten()
         .unwrap_or(0);
-    cx.set_global(MainWindow(hwnd));
+    cx.set_global(MainWindow {
+        hwnd,
+        handle: window_handle,
+        never_shown: hidden,
+    });
     if state.settings_snapshot().always_on_top {
         win32::defer(cx, move || win32::set_topmost(hwnd, true));
     }
@@ -170,7 +187,7 @@ fn on_deck_opened(
                 if hide {
                     // `ShowWindow` dispatches messages, so it must not run while
                     // the App is borrowed inside this close handler.
-                    win32::defer(cx, move || win32::set_visible(hwnd, false));
+                    win32::defer(cx, move || win32::hide(hwnd));
                 }
                 // `false` vetoes the close: the engine keeps running.
                 !hide
@@ -186,7 +203,7 @@ fn on_deck_opened(
     crate::runtime::foreground::start(weak.clone(), Arc::clone(&state), cx);
     crate::runtime::eco::start(weak.clone(), Arc::clone(&state), cx);
     crate::runtime::tray::spawn_hotkeys(weak.clone(), cx);
-    crate::runtime::gamepad::start(weak.clone(), cx);
+    crate::runtime::gamepad::start(&controller, cx);
     crate::runtime::tray::spawn_tray(weak.clone(), tray_actions, cx);
     crate::runtime::tray::spawn_show_requests(weak, instance, cx);
 
@@ -223,13 +240,4 @@ fn prune_old_clips(state: Arc<AppState>, cx: &mut App) {
         }
     })
     .detach();
-}
-
-fn init_logging() {
-    // `env_logger` writes to stderr; in a release Windows build there is no
-    // console, so the output is discarded harmlessly.
-    let _ = env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("yascreenclipper=info,warn"),
-    )
-    .try_init();
 }

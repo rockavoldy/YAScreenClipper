@@ -185,6 +185,7 @@ impl AudioCapture {
     /// `status` is the engine's shared audio-error slot: the thread writes the
     /// reason it cannot capture (endpoint busy, AAC missing...) so the UI can
     /// show *why* clips come out without audio instead of guessing.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         system: bool,
         mic: bool,
@@ -482,7 +483,7 @@ mod imp {
             // downstream mix and the AAC encoder both assume interleaved
             // stereo (`CHANNELS`), never the endpoint's native layout.
             if silent || data.is_null() {
-                native.extend(std::iter::repeat(0.0).take(frames as usize * CHANNELS as usize));
+                native.extend(std::iter::repeat_n(0.0, frames as usize * CHANNELS as usize));
             } else if ep.float {
                 let src = std::slice::from_raw_parts(data as *const f32, n);
                 downmix(src, ep.channels, &mut native);
@@ -506,7 +507,7 @@ mod imp {
                     .collect();
                 downmix(&tmp, ep.channels, &mut native);
             } else {
-                native.extend(std::iter::repeat(0.0).take(frames as usize * CHANNELS as usize));
+                native.extend(std::iter::repeat_n(0.0, frames as usize * CHANNELS as usize));
             }
             let _ = ep.capture.ReleaseBuffer(frames);
         }
@@ -703,6 +704,7 @@ mod imp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         system: bool,
         mic: bool,
@@ -851,7 +853,7 @@ mod imp {
                         idle_loopback_polls = 0;
                     }
                     if idle_loopback_polls >= MAX_IDLE_LOOPBACK_POLLS {
-                        pending.extend(mic_queue.drain(..));
+                        pending.append(&mut mic_queue);
                     } else {
                         mix_into_loopback(&mut pending, &mut loopback_queue, &mut mic_queue);
                     }
@@ -859,7 +861,7 @@ mod imp {
                 } else {
                     // System audio is disabled, or its device is still busy:
                     // the microphone is the only clock.
-                    pending.extend(mic_queue.drain(..));
+                    pending.append(&mut mic_queue);
                 }
 
                 let Some(enc) = encoder.as_ref() else {

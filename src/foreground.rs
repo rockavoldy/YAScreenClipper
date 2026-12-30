@@ -101,8 +101,10 @@ fn exe_name_for_pid(pid: u32) -> Option<String> {
             TH32CS_SNAPPROCESS,
         };
         if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            let mut entry = PROCESSENTRY32W::default();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
             let mut name: Option<String> = None;
             if Process32FirstW(snapshot, &mut entry).is_ok() {
                 loop {

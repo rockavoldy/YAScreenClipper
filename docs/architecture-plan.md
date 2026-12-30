@@ -178,14 +178,16 @@ Code written 2026-12-30, with controller tests. The app itself still needs a run
 
 ## Housekeeping
 
-- [ ] Write logs to a rotating file in `%APPDATA%\YAScreenClipper`. Release builds discard them today. Doing this early would help diagnose everything above.
-- [ ] Make "Play a sound on save" work, or hide it. Nothing reads the setting.
-- [ ] Make "Launch at startup" start hidden, as its description says. The window opens today.
-- [ ] Stop [creating a thumbnail](../src/state.rs#L189) on every save. Nothing displays it.
-- [ ] Don't run the gamepad thread unless a controller binding exists or one is being recorded. It wakes every 8 ms.
-- [ ] Remove the unused library methods from `AppState`, depending on decision 3.
-- [ ] Fix the existing clippy warnings (22 in the library), then make CI fail on new ones.
-- [ ] Correct the docs: `AGENTS.md` lists `library` and `thumbs` UI modules that don't exist, the README claims an update check at launch, and `settings.rs` says the app never opens a socket.
+Done 2026-12-30. The hidden start, the save sound and the log file still need a check on Windows.
+
+- [x] Write logs to a rotating file in `%APPDATA%\YAScreenClipper`. Release builds discard them today. Doing this early would help diagnose everything above.
+- [x] Make "Play a sound on save" work, or hide it. Nothing reads the setting.
+- [x] Make "Launch at startup" start hidden, as its description says. The window opens today.
+- [x] Stop [creating a thumbnail](../src/state.rs#L189) on every save. Nothing displays it.
+- [x] Don't run the gamepad thread unless a controller binding exists or one is being recorded. It wakes every 8 ms.
+- [x] Remove the unused library methods from `AppState`, depending on decision 3.
+- [x] Fix the existing clippy warnings (22 in the library), then make CI fail on new ones.
+- [x] Correct the docs: `AGENTS.md` lists `library` and `thumbs` UI modules that don't exist, the README claims an update check at launch, and `settings.rs` says the app never opens a socket.
 
 ## Checking the work
 
