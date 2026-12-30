@@ -5,6 +5,7 @@ pub mod gif;
 pub mod library;
 pub mod recorder;
 pub mod ring;
+pub mod telemetry;
 
 pub use library::TrimResult;
 pub use recorder::{

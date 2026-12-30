@@ -34,7 +34,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use super::ring::{EncodedPacket, RollingRingBuffer, TrackKind};
+use super::telemetry::{FrameStats, FrameTelemetry};
 
 // ---------------------------------------------------------------------------
 // Public data model (mirrored 1:1 by `src/lib/types.ts` on the frontend)
@@ -242,15 +243,16 @@ pub struct EngineStats {
     pub target_fps: u32,
     /// Configured encode bitrate (kbps) — shown on the HUD / deck.
     pub bitrate_kbps: u32,
-    pub capture_fps: f32,
+    /// What happened to the frames since the engine was armed.
+    pub frames: FrameStats,
     pub buffer_seconds: u32,
     pub buffered_seconds: f32,
     pub ring_bytes: u64,
     pub ring_frames: u32,
     pub process_rss_bytes: u64,
-    pub encode_ms_avg: f32,
-    pub gpu_submit_ms_avg: f32,
-    pub dropped_frames: u64,
+    /// Memory only this process uses, paged out or not. Windows can trim the
+    /// working set, so this is the one that shows a leak.
+    pub process_private_bytes: u64,
     pub device_resets: u32,
     pub audio_system: bool,
     pub audio_mic: bool,
@@ -273,10 +275,22 @@ pub struct ClipWriteResult {
     pub duration_seconds: f32,
     pub size_bytes: u64,
     pub flush_ms: f32,
+    pub timing: FlushTiming,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub has_audio: bool,
+}
+
+/// Where the time of a save went, in milliseconds.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct FlushTiming {
+    /// Copying the packet list, which holds up the capture thread.
+    pub snapshot: f32,
+    /// Creating the file and handing over every packet.
+    pub write: f32,
+    /// Waiting for Media Foundation to finish the file.
+    pub finalize: f32,
 }
 
 /// Anything that can go wrong in the engine. Converted to a plain `String` at
@@ -328,17 +342,13 @@ struct SharedState {
     /// Set for the duration of a save, see [`FlushFlag`].
     flushing: AtomicBool,
     generation: Arc<AtomicU32>,
-    dropped_frames: AtomicU64,
+    frames: Mutex<FrameTelemetry>,
     device_resets: AtomicU32,
-    frames_encoded: AtomicU64,
-    encode_ns_total: AtomicU64,
-    submit_ns_total: AtomicU64,
     started_at: Mutex<Option<Instant>>,
     state: RwLock<EngineState>,
     last_error: RwLock<Option<String>>,
     encoder: RwLock<EncoderInfo>,
     dimensions: RwLock<(u32, u32)>,
-    capture_fps: RwLock<f32>,
     audio_drift_ms: RwLock<f32>,
     /// Shared with the audio thread, hence the `Arc`.
     ring: Arc<Mutex<RollingRingBuffer>>,
@@ -355,17 +365,13 @@ impl SharedState {
             privacy_gate: AtomicBool::new(false),
             flushing: AtomicBool::new(false),
             generation: Arc::new(AtomicU32::new(1)),
-            dropped_frames: AtomicU64::new(0),
+            frames: Mutex::new(FrameTelemetry::new(Instant::now())),
             device_resets: AtomicU32::new(0),
-            frames_encoded: AtomicU64::new(0),
-            encode_ns_total: AtomicU64::new(0),
-            submit_ns_total: AtomicU64::new(0),
             started_at: Mutex::new(None),
             state: RwLock::new(EngineState::Idle),
             last_error: RwLock::new(None),
             encoder: RwLock::new(EncoderInfo::default()),
             dimensions: RwLock::new((0, 0)),
-            capture_fps: RwLock::new(0.0),
             audio_drift_ms: RwLock::new(0.0),
             ring: Arc::new(Mutex::new(RollingRingBuffer::new(
                 cfg.buffer_seconds,
@@ -410,6 +416,13 @@ impl SharedState {
             .store(if freq == 0 { 10_000_000 } else { freq }, Ordering::Release);
     }
 
+    /// Copies the samples first, so that sorting them never holds up the
+    /// capture thread.
+    fn frame_stats(&self) -> FrameStats {
+        let frames = self.frames.lock().clone();
+        frames.stats()
+    }
+
     /// "Now" on the clock that stamps packets.
     fn now_hns(&self) -> i64 {
         win::QpcClock::from_shared(
@@ -425,6 +438,10 @@ impl SharedState {
         *self.last_error.write() = Some(msg);
         self.set_state(EngineState::Error);
     }
+}
+
+fn elapsed_ms(since: Instant) -> f32 {
+    since.elapsed().as_secs_f32() * 1000.0
 }
 
 pub fn default_output_dir() -> PathBuf {
@@ -549,8 +566,9 @@ impl CaptureEngine {
 
     pub fn stats(&self) -> EngineStats {
         let cfg = self.config.read().clone();
+        let frames = self.shared.frame_stats();
+        let memory = process_memory();
         let ring = self.shared.ring.lock();
-        let frames = self.shared.frames_encoded.load(Ordering::Relaxed).max(1);
         let (w, h) = *self.shared.dimensions.read();
 
         EngineStats {
@@ -561,19 +579,13 @@ impl CaptureEngine {
             height: h,
             target_fps: cfg.target_fps,
             bitrate_kbps: cfg.bitrate_kbps,
-            capture_fps: *self.shared.capture_fps.read(),
+            frames,
             buffer_seconds: cfg.buffer_seconds,
             buffered_seconds: ring.span_seconds(),
             ring_bytes: ring.bytes() as u64,
             ring_frames: ring.video_frames() as u32,
-            process_rss_bytes: process_rss_bytes(),
-            encode_ms_avg: (self.shared.encode_ns_total.load(Ordering::Relaxed) as f64
-                / frames as f64
-                / 1.0e6) as f32,
-            gpu_submit_ms_avg: (self.shared.submit_ns_total.load(Ordering::Relaxed) as f64
-                / frames as f64
-                / 1.0e6) as f32,
-            dropped_frames: self.shared.dropped_frames.load(Ordering::Relaxed),
+            process_rss_bytes: memory.working_set,
+            process_private_bytes: memory.private,
             device_resets: self.shared.device_resets.load(Ordering::Relaxed),
             audio_system: cfg.capture_system_audio,
             audio_mic: cfg.capture_microphone,
@@ -668,10 +680,7 @@ impl CaptureEngine {
         *self.shared.last_error.write() = None;
         self.shared.stop_requested.store(false, Ordering::Release);
         self.shared.running.store(true, Ordering::Release);
-        self.shared.frames_encoded.store(0, Ordering::Relaxed);
-        self.shared.encode_ns_total.store(0, Ordering::Relaxed);
-        self.shared.submit_ns_total.store(0, Ordering::Relaxed);
-        self.shared.dropped_frames.store(0, Ordering::Relaxed);
+        *self.shared.frames.lock() = FrameTelemetry::new(Instant::now());
         *self.shared.started_at.lock() = Some(Instant::now());
         self.shared.set_state(EngineState::Starting);
 
@@ -831,6 +840,7 @@ impl CaptureEngine {
             ring.snapshot(max_seconds)
         };
         // ----------------------------------------------------------------
+        let snapshot = elapsed_ms(t0);
 
         let header = self
             .video_format
@@ -853,7 +863,10 @@ impl CaptureEngine {
         };
 
         let has_audio = !audio.is_empty();
-        mux_packets_to_mp4(&path, &header, &video, &audio)?;
+        let timing = FlushTiming {
+            snapshot,
+            ..mux_packets_to_mp4(&path, &header, &video, &audio)?
+        };
 
         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
@@ -862,7 +875,8 @@ impl CaptureEngine {
             file_name,
             duration_seconds: duration_hns as f32 / HNS_PER_SECOND as f32,
             size_bytes,
-            flush_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            flush_ms: elapsed_ms(t0),
+            timing,
             width: header.width,
             height: header.height,
             fps: cfg.target_fps,
@@ -902,7 +916,9 @@ mod win {
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::System::Performance::QueryPerformanceCounter;
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
@@ -1859,20 +1875,21 @@ float4 PSMain(VSOut i) : SV_Target {
         }
 
         /// Feeds one NV12 texture. `force_key` is used right after a device
-        /// reset so the new generation always begins with an IDR.
+        /// reset so the new generation always begins with an IDR. Returns
+        /// whether the encoder took the frame.
         pub fn submit(
             &mut self,
             texture: &ID3D11Texture2D,
             pts_hns: i64,
             duration_hns: i64,
             force_key: bool,
-        ) -> RResult<()> {
+        ) -> RResult<bool> {
             unsafe {
                 if self.async_mode {
                     // Async MFTs must be driven by METransformNeedInput.
                     self.pump_events(true)?;
                     if self.pending_input == 0 {
-                        return Ok(()); // encoder is saturated; caller drops the frame
+                        return Ok(false); // encoder is saturated
                     }
                     self.pending_input -= 1;
                 }
@@ -1901,8 +1918,8 @@ float4 PSMain(VSOut i) : SV_Target {
                 }
 
                 match self.transform.ProcessInput(0, &sample, 0) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(()),
+                    Ok(()) => Ok(true),
+                    Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(false),
                     Err(e) => Err(hr(e)),
                 }
             }
@@ -2144,12 +2161,15 @@ float4 PSMain(VSOut i) : SV_Target {
     // ------------------------------------------------------------- muxing
     /// Remuxes ring-buffer packets into a fragmented-friendly MP4 with a
     /// pass-through sink writer (no re-encode, ~1 GB/s effective throughput).
+    ///
+    /// Leaves [`FlushTiming::snapshot`] to the caller.
     pub(super) fn mux(
         path: &Path,
         header: &VideoFormatHeader,
         video: &[EncodedPacket],
         audio: &[EncodedPacket],
-    ) -> RResult<()> {
+    ) -> RResult<FlushTiming> {
+        let write_start = Instant::now();
         unsafe {
             let _session = MfSession::new()?;
             let wide: Vec<u16> = path
@@ -2267,8 +2287,15 @@ float4 PSMain(VSOut i) : SV_Target {
                 }
             }
 
+            let write = elapsed_ms(write_start);
+
+            let finalize_start = Instant::now();
             writer.Finalize().map_err(hr)?;
-            Ok(())
+            Ok(FlushTiming {
+                snapshot: 0.0,
+                write,
+                finalize: elapsed_ms(finalize_start),
+            })
         }
     }
 
@@ -2296,15 +2323,23 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     // -------------------------------------------------------------- misc
-    pub(super) fn rss_bytes() -> u64 {
-        unsafe {
-            let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-            let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, size).is_ok() {
-                pmc.WorkingSetSize as u64
-            } else {
-                0
-            }
+    pub(super) fn process_memory() -> ProcessMemory {
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let read = unsafe {
+            // The size tells Windows that this is the longer version.
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+                size,
+            )
+        };
+        if read.is_err() {
+            return ProcessMemory::default();
+        }
+        ProcessMemory {
+            working_set: counters.WorkingSetSize as u64,
+            private: counters.PrivateUsage as u64,
         }
     }
 
@@ -2329,6 +2364,9 @@ float4 PSMain(VSOut i) : SV_Target {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 
+    /// How often the numbers go to the log, at `debug` level.
+    const SUMMARY_EVERY: Duration = Duration::from_secs(60);
+
     // ------------------------------------------------------- capture loop
     pub(super) fn capture_loop(
         shared: Arc<SharedState>,
@@ -2348,6 +2386,7 @@ float4 PSMain(VSOut i) : SV_Target {
             shared.qpc_freq.load(Ordering::Acquire),
         );
         let mut backoff_ms = 40u64;
+        let mut last_summary = Instant::now();
 
         'outer: while !shared.stop_requested.load(Ordering::Acquire) {
             // ---------------- build (or rebuild) the graphics stack -------
@@ -2408,8 +2447,8 @@ float4 PSMain(VSOut i) : SV_Target {
             let mut force_key = true;
             let mut was_gated = false;
             let mut last_texture: Option<ID3D11Texture2D> = None;
-            let mut fps_window = Instant::now();
-            let mut fps_frames = 0u32;
+            // The current picture is not in the recording yet.
+            let mut unrecorded = false;
 
             // ---------------------------- steady-state capture ------------
             loop {
@@ -2448,10 +2487,21 @@ float4 PSMain(VSOut i) : SV_Target {
                     // We fell badly behind (machine suspended, GPU stalled):
                     // resync rather than trying to catch up frame by frame.
                     next_deadline = Instant::now() + frame_interval;
-                    shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    shared.frames.lock().dropped();
                 }
 
-                let submit_start = Instant::now();
+                shared.frames.lock().tick(Instant::now());
+                if last_summary.elapsed() >= SUMMARY_EVERY {
+                    last_summary = Instant::now();
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "[yascreenclipper] {}, {} MB private",
+                            shared.frame_stats(),
+                            process_memory().private / (1024 * 1024)
+                        );
+                    }
+                }
+
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
 
@@ -2474,6 +2524,7 @@ float4 PSMain(VSOut i) : SV_Target {
                             match res.cast::<ID3D11Texture2D>() {
                                 Ok(t) => {
                                     last_texture = Some(t.clone());
+                                    unrecorded = true;
                                     texture = Some(t);
                                 }
                                 Err(e) => {
@@ -2503,7 +2554,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     }
                     Err(e) => {
                         log::warn!("[yascreenclipper] acquire error: {e}");
-                        shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                        shared.frames.lock().dropped();
                         let _ = unsafe { gfx.duplication.ReleaseFrame() };
                         continue;
                     }
@@ -2517,6 +2568,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     // frame so the buffer restarts cleanly.
                     if shared.privacy_gate.load(Ordering::Acquire) {
                         was_gated = true;
+                        shared.frames.lock().paused();
                     } else {
                         // Build the converter from the surface we actually got,
                         // and rebuild it (cheaply) if the desktop switches
@@ -2545,10 +2597,11 @@ float4 PSMain(VSOut i) : SV_Target {
                             }
                         }
 
+                        let convert_start = Instant::now();
                         let conv = converter.as_ref().expect("converter built above");
                         if let Err(e) = conv.convert(tex) {
                             log::warn!("[yascreenclipper] color convert failed: {e}");
-                            shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            shared.frames.lock().dropped();
 
                             // Last-resort recovery: the surface changed while we
                             // were converting. Rebuild the whole stack instead of
@@ -2565,19 +2618,28 @@ float4 PSMain(VSOut i) : SV_Target {
                         // stack actually works, so only now is it safe to reset
                         // the rebuild backoff.
                         backoff_ms = 40;
+                        shared.frames.lock().converted(convert_start.elapsed());
                         if was_gated {
                             force_key = true;
                             was_gated = false;
                         }
                         let pts = clock.now_hns();
-                        let submit_ns = submit_start.elapsed().as_nanos() as u64;
                         let encode_start = Instant::now();
 
-                        if let Err(e) = encoder.submit(&conv.nv12, pts, frame_hns, force_key) {
-                            log::warn!("[yascreenclipper] encoder submit failed: {e}");
-                            shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            force_key = false;
+                        match encoder.submit(&conv.nv12, pts, frame_hns, force_key) {
+                            Ok(accepted) => {
+                                force_key = false;
+                                let mut frames = shared.frames.lock();
+                                if accepted {
+                                    frames.recorded(encode_start, std::mem::take(&mut unrecorded));
+                                } else {
+                                    frames.dropped();
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!("[yascreenclipper] encoder submit failed: {e}");
+                                shared.frames.lock().dropped();
+                            }
                         }
 
                         let ring = Arc::clone(&shared.ring);
@@ -2597,12 +2659,7 @@ float4 PSMain(VSOut i) : SV_Target {
                             log::warn!("[yascreenclipper] encoder drain failed: {e}");
                         }
 
-                        shared.frames_encoded.fetch_add(1, Ordering::Relaxed);
-                        shared
-                            .encode_ns_total
-                            .fetch_add(encode_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        shared.submit_ns_total.fetch_add(submit_ns, Ordering::Relaxed);
-                        fps_frames += 1;
+                        shared.frames.lock().encoded(encode_start.elapsed());
                     }
                 }
 
@@ -2610,13 +2667,6 @@ float4 PSMain(VSOut i) : SV_Target {
                 // counts the frame and will refuse the next acquire otherwise.
                 unsafe {
                     let _ = gfx.duplication.ReleaseFrame();
-                }
-
-                if fps_window.elapsed() >= Duration::from_millis(500) {
-                    *shared.capture_fps.write() =
-                        fps_frames as f32 / fps_window.elapsed().as_secs_f32();
-                    fps_frames = 0;
-                    fps_window = Instant::now();
                 }
             }
         }
@@ -2644,12 +2694,21 @@ fn mux_packets_to_mp4(
     header: &VideoFormatHeader,
     video: &[EncodedPacket],
     audio: &[EncodedPacket],
-) -> RResult<()> {
+) -> RResult<FlushTiming> {
     win::mux(path, header, video, audio)
 }
 
-pub fn process_rss_bytes() -> u64 {
-    win::rss_bytes()
+/// In bytes, zero if Windows won't say.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessMemory {
+    /// What is in physical memory right now.
+    pub working_set: u64,
+    /// What only this process uses, paged out or not.
+    pub private: u64,
+}
+
+pub fn process_memory() -> ProcessMemory {
+    win::process_memory()
 }
 
 fn set_thread_priority_above_normal() {

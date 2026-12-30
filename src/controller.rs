@@ -744,6 +744,7 @@ mod tests {
                 duration_seconds: 65.0,
                 size_bytes: 2 * 1024 * 1024,
                 flush_ms: 12.0,
+                timing: Default::default(),
                 width: 0,
                 height: 0,
                 fps: 60,

@@ -238,11 +238,15 @@ impl AppState {
 
         let clip = self.engine.flush_to_disk(max_seconds)?;
         log::info!(
-            "[yascreenclipper] saved {} ({:.1}s, {:.1} MB) in {:.1} ms",
+            "[yascreenclipper] saved {} ({:.1}s, {:.1} MB) in {:.1} ms \
+             (snapshot {:.1}, write {:.1}, finalise {:.1})",
             clip.file_name,
             clip.duration_seconds,
             clip.size_bytes as f32 / 1_048_576.0,
-            clip.flush_ms
+            clip.flush_ms,
+            clip.timing.snapshot,
+            clip.timing.write,
+            clip.timing.finalize
         );
         Ok(clip)
     }
@@ -460,7 +464,7 @@ impl AppState {
         SystemReport {
             os: std::env::consts::OS.to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            process_rss_bytes: crate::media::recorder::process_rss_bytes(),
+            process_rss_bytes: crate::media::recorder::process_memory().working_set,
             output_dir: self.settings.read().output_dir.clone(),
             monitors: enumerate_monitors(),
         }

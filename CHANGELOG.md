@@ -63,6 +63,13 @@ IPC layer are gone.
 - **New app icon.** A record button with a clipped progress ring replaces the
   neon play triangle in the executable, tray and installers. The source artwork
   is `icons/app_icon.jpeg`; the PNG, ICO and ICNS files next to it are generated from it.
+- **The deck's numbers can be trusted.** A frame the encoder turned away used to
+  count as recorded; it now shows under DROPPED. CAPTURE includes repeats of a still
+  screen, so the new row NEW FRAMES says how many frames per second showed something
+  new. ENCODE is the median and the 99th percentile of the last few hundred frames,
+  where an average since arming hid stutter. The log says how long each part of a
+  save took, and with `RUST_LOG=yascreenclipper=debug` it gets a summary every
+  minute while armed.
 
 ### Fixed
 
