@@ -149,6 +149,9 @@ IPC layer are gone.
 - **The app can't become unreachable.** Closing the window hides it only when the
   tray icon exists; otherwise it quits. Starting the app a second time shows the
   running copy instead of starting another recorder.
+- **A rejected settings change leaves nothing behind.** If a hotkey, the startup
+  entry, the output folder or the save fails, the whole change is undone. Parts of
+  it used to stay in memory and could be saved later.
 - **A failed save no longer leaves the deck on SAVING**, and stopping the buffer
   during a save no longer shows it as armed afterwards.
 

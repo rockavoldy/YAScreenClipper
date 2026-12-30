@@ -506,31 +506,25 @@ impl Deck {
     /// aborts the whole patch and leaves the old binding live and the file
     /// untouched.
     pub fn apply_patch(&mut self, patch: SettingsPatch, cx: &mut Context<Self>) {
-        let hotkeys = Arc::clone(&self.hotkeys);
-        let current_save = self.settings.hotkey_save.clone();
-        let mut rebind = |old: &str, new: &str| {
-            // `update_settings` does not say which action it is rebinding, so the
-            // two stored values identify it.
-            let action = if old == current_save {
-                HotkeyAction::Save
-            } else {
-                HotkeyAction::Toggle
-            };
-            hotkeys.lock().rebind(action, new).map(|_| ())
-        };
-
-        let hwnd = self.hwnd;
-        // `SetWindowPos` must not run while the App is borrowed, so the value is
-        // captured here and applied after the update.
-        let mut topmost_request: Option<bool> = None;
-        let mut topmost = |on: bool| topmost_request = Some(on);
-
-        // Capture before `patch` is moved into `update_settings`.
+        // Captured before `patch` is moved into `update_settings`.
         let needs_encoder_restart = patch.affects_encoder();
+        let topmost = patch.always_on_top;
 
-        match self.state.update_settings(patch, &mut rebind, &mut topmost) {
+        let result = self.state.update_settings(
+            patch,
+            &mut self.hotkeys.lock(),
+            &mut crate::platform::autostart::set_enabled,
+        );
+        match result {
             Ok(settings) => {
                 self.settings = settings;
+                if let Some(on) = topmost {
+                    // `SetWindowPos` must not run while the App is borrowed.
+                    let hwnd = self.hwnd;
+                    crate::platform::win32::defer(cx, move || {
+                        crate::platform::win32::set_topmost(hwnd, on)
+                    });
+                }
                 if needs_encoder_restart {
                     if self.state.is_armed() {
                         // fps/bitrate/codec/monitor/audio are baked into the
@@ -552,12 +546,6 @@ impl Deck {
                 // the view must not pretend otherwise.
                 self.status_error("Settings not saved", &e);
             }
-        }
-
-        if let Some(on) = topmost_request {
-            crate::platform::win32::defer(cx, move || {
-                crate::platform::win32::set_topmost(hwnd, on)
-            });
         }
         cx.notify();
     }

@@ -142,6 +142,16 @@ pub fn set(exe: Option<&std::path::Path>) -> Result<(), String> {
     }
 }
 
+/// Turns launch-at-startup on or off for this executable.
+pub fn set_enabled(enabled: bool) -> Result<(), String> {
+    if enabled {
+        set(std::env::current_exe().ok().as_deref())
+            .map_err(|e| format!("could not enable launch at startup: {e}"))
+    } else {
+        set(None).map_err(|e| format!("could not disable launch at startup: {e}"))
+    }
+}
+
 /// Brings the Run key in line with the persisted setting. Called once at
 /// startup (and after every change to `launch_at_startup`). Errors are logged,
 /// never fatal: a locked registry must not stop the app from running.

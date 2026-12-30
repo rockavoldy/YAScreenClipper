@@ -132,9 +132,9 @@ Settings, ECO and engine start all write the live buffer length. Re-arming or re
 
 [update_settings](../src/state.rs#L366) edits live settings before steps that can fail, so a rejected change can remain in memory and be saved later.
 
-- [ ] Apply the patch to a copy, save it, then swap it in.
-- [ ] Undo hotkey and autostart changes if a later step fails.
-- [ ] Pass the hotkey action explicitly. [Deck](../src/ui/deck.rs#L516) currently guesses it by comparing the old combo.
+- [x] Apply the patch to a copy, save it, then swap it in.
+- [x] Undo hotkey and autostart changes if a later step fails.
+- [x] Pass the hotkey action explicitly. [Deck](../src/ui/deck.rs#L516) currently guesses it by comparing the old combo.
 
 ### 2.4 Reliable engine state
 

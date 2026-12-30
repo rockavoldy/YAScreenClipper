@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::clipmeta::{ClipMetaEntry, ClipMetaStore};
@@ -29,6 +29,7 @@ use crate::media::recorder::{
     enumerate_monitors, CaptureEngine, ClipWriteResult, Codec, EngineStats, MonitorInfo,
     RateControl,
 };
+use crate::platform::hotkeys::{HotkeyAction, Registered};
 use crate::settings::{
     CaptureProfile, LoadedSettings, ProfileMapEntry, Settings, SettingsStore,
 };
@@ -41,6 +42,7 @@ use crate::settings::{
 /// all read it concurrently.
 pub struct AppState {
     pub engine: Arc<CaptureEngine>,
+    /// Read freely; written only by [`AppState::edit_settings`].
     settings: RwLock<Settings>,
     store: SettingsStore,
     /// Why the saved settings are not in use, if they are not. For the user.
@@ -409,74 +411,90 @@ impl AppState {
         self.settings.read().clone()
     }
 
+    /// The one way settings change: edit a copy, save it, then swap it in. If
+    /// `edit` or the save fails, the live settings and the file stay as they
+    /// were.
+    ///
+    /// Edits are serialised, and readers are only blocked for the swap. `edit`
+    /// must not touch the engine, which reads the settings itself.
+    fn edit_settings(
+        &self,
+        edit: impl FnOnce(&mut Settings) -> Result<(), String>,
+    ) -> Result<Settings, String> {
+        let current = self.settings.upgradable_read();
+        let mut next = current.clone();
+        edit(&mut next)?;
+        self.store.save(&next)?;
+        *RwLockUpgradableReadGuard::upgrade(current) = next.clone();
+        Ok(next)
+    }
+
     /// Applies a patch, all-or-nothing.
     ///
-    /// Ordering matters and is inherited from the Tauri implementation:
-    /// hotkeys are re-registered with the OS *before* anything is persisted, so
-    /// a combo owned by another app fails the whole patch and leaves the old
-    /// binding registered and the file untouched.
+    /// A combo owned by another app, an output folder that cannot be created, a
+    /// locked registry or a failed save each reject the whole patch: hotkeys and
+    /// launch-at-startup go back to what they were, and nothing is persisted.
+    /// The engine only hears about settings that were saved.
     ///
-    /// `rebind` is injected rather than called directly because the hotkey
-    /// manager only exists on Windows and only inside the running app; tests
-    /// exercise the pure halves ([`hotkey_conflict`], [`apply_patch_values`])
-    /// instead.
+    /// Must run on the thread that owns the hotkey manager. `set_autostart`
+    /// writes the registry, which is why tests inject it.
     pub fn update_settings(
         &self,
         patch: SettingsPatch,
-        rebind: &mut dyn FnMut(&str, &str) -> Result<(), String>,
-        apply_topmost: &mut dyn FnMut(bool),
+        hotkeys: &mut Registered,
+        set_autostart: &mut dyn FnMut(bool) -> Result<(), String>,
     ) -> Result<Settings, String> {
-        let mut s = self.settings.write();
+        let mut rebound = Vec::new();
+        let mut previous_autostart = None;
 
-        // Conflicts are rejected up front so one combo can never drive both
-        // actions.
-        hotkey_conflict(&patch, &s)?;
+        let saved = self.edit_settings(|s| {
+            // Conflicts are rejected up front so one combo can never drive both
+            // actions.
+            hotkey_conflict(&patch, s)?;
+            let launched_at_startup = s.launch_at_startup;
+            apply_patch_values(&patch, s)?;
 
-        // Register first: if the OS refuses the combo nothing below runs.
-        if let Some(v) = patch.hotkey_save.clone() {
-            rebind(&s.hotkey_save, &v)?;
-            s.hotkey_save = v;
+            for (action, combo) in [
+                (HotkeyAction::Save, &patch.hotkey_save),
+                (HotkeyAction::Toggle, &patch.hotkey_toggle),
+            ] {
+                if let Some(combo) = combo {
+                    rebound.push((action, hotkeys.rebind(action, combo)?));
+                }
+            }
+            if let Some(on) = patch.launch_at_startup {
+                set_autostart(on)?;
+                previous_autostart = Some(launched_at_startup);
+            }
+            Ok(())
+        });
+
+        let settings = match saved {
+            Ok(settings) => settings,
+            Err(e) => {
+                for (action, previous) in rebound.into_iter().rev() {
+                    hotkeys.restore(action, previous);
+                }
+                if let Some(Err(undo)) = previous_autostart.map(set_autostart) {
+                    log::warn!("[yascreenclipper] could not undo launch at startup: {undo}");
+                }
+                return Err(e);
+            }
+        };
+
+        if patch.buffer_seconds.is_some() {
+            self.engine.set_buffer_seconds(settings.buffer_seconds);
         }
-        if let Some(v) = patch.hotkey_toggle.clone() {
-            rebind(&s.hotkey_toggle, &v)?;
-            s.hotkey_toggle = v;
+        self.engine
+            .set_audio_volumes(settings.game_volume, settings.mic_volume);
+        // Follow a new folder on the running engine, so the next save lands
+        // there without a restart.
+        self.engine.set_output_dir(self.output_dir());
+        if patch.privacy_pause_when_unfocused.is_some() {
+            // Follow the switch now instead of at the next 2 s poll.
+            self.prime_privacy_gate();
         }
-
-        let effects = apply_patch_values(&patch, &mut s)?;
-        // Side effects run before the file write, so a bad output folder fails
-        // the patch instead of persisting a path the engine cannot use.
-        effects.apply(&self.engine, apply_topmost)?;
-
-        self.store.save(&s)?;
-        Ok(s.clone())
-    }
-
-    /// Re-registers just the save hotkey (kept for API symmetry; the settings
-    /// view goes through `update_settings` so both hotkeys rebind the same way).
-    pub fn set_save_hotkey(
-        &self,
-        accelerator: String,
-        rebind: &mut dyn FnMut(&str, &str) -> Result<(), String>,
-    ) -> Result<String, String> {
-        let previous = self.settings.read().hotkey_save.clone();
-        rebind(&previous, &accelerator)?;
-        let mut s = self.settings.write();
-        s.hotkey_save = accelerator.clone();
-        self.store.save(&s)?;
-        Ok(accelerator)
-    }
-
-    pub fn set_toggle_hotkey(
-        &self,
-        accelerator: String,
-        rebind: &mut dyn FnMut(&str, &str) -> Result<(), String>,
-    ) -> Result<String, String> {
-        let previous = self.settings.read().hotkey_toggle.clone();
-        rebind(&previous, &accelerator)?;
-        let mut s = self.settings.write();
-        s.hotkey_toggle = accelerator.clone();
-        self.store.save(&s)?;
-        Ok(accelerator)
+        Ok(settings)
     }
 
     // -----------------------------------------------------------------------
@@ -488,7 +506,6 @@ impl AppState {
     }
 
     pub fn save_profile(&self, profile: CaptureProfile) -> Result<Settings, String> {
-        let mut s = self.settings.write();
         let id = profile.id.trim().to_ascii_lowercase();
         if id.is_empty() {
             return Err("profile id cannot be empty".into());
@@ -504,66 +521,68 @@ impl AppState {
         profile.target_fps = profile.target_fps.clamp(24, 240);
         profile.bitrate_kbps = profile.bitrate_kbps.clamp(1_000, 150_000);
 
-        if let Some(existing) = s.profiles.iter_mut().find(|p| p.id == id) {
-            *existing = profile;
-        } else {
-            s.profiles.push(profile);
-        }
-        self.store.save(&s)?;
-        Ok(s.clone())
+        self.edit_settings(|s| {
+            if let Some(existing) = s.profiles.iter_mut().find(|p| p.id == id) {
+                *existing = profile;
+            } else {
+                s.profiles.push(profile);
+            }
+            Ok(())
+        })
     }
 
     pub fn delete_profile(&self, profile_id: &str) -> Result<Settings, String> {
-        let mut s = self.settings.write();
-        let before = s.profiles.len();
-        s.profiles.retain(|p| p.id != profile_id);
-        if s.profiles.len() == before {
-            return Err(format!("profile '{profile_id}' not found"));
-        }
-        s.profile_map.retain(|m| m.profile_id != profile_id);
-        self.store.save(&s)?;
-        Ok(s.clone())
+        self.edit_settings(|s| {
+            let before = s.profiles.len();
+            s.profiles.retain(|p| p.id != profile_id);
+            if s.profiles.len() == before {
+                return Err(format!("profile '{profile_id}' not found"));
+            }
+            s.profile_map.retain(|m| m.profile_id != profile_id);
+            Ok(())
+        })
     }
 
     /// Replaces the whole exe → profile map. Rows with empty exes or unknown
     /// profile ids are dropped; duplicate exes keep the first entry.
     pub fn set_profile_map(&self, map: Vec<ProfileMapEntry>) -> Result<Settings, String> {
-        let mut s = self.settings.write();
-        let mut seen = std::collections::HashSet::new();
-        let cleaned: Vec<ProfileMapEntry> = map
-            .into_iter()
-            .filter_map(|m| {
-                let exe = m.exe_name.trim().to_ascii_lowercase();
-                if exe.is_empty() || s.profile_by_id(&m.profile_id).is_none() {
-                    return None;
-                }
-                if !seen.insert(exe.clone()) {
-                    return None;
-                }
-                Some(ProfileMapEntry {
-                    profile_id: m.profile_id,
-                    exe_name: exe,
+        self.edit_settings(|s| {
+            let mut seen = std::collections::HashSet::new();
+            let cleaned: Vec<ProfileMapEntry> = map
+                .into_iter()
+                .filter_map(|m| {
+                    let exe = m.exe_name.trim().to_ascii_lowercase();
+                    if exe.is_empty() || s.profile_by_id(&m.profile_id).is_none() {
+                        return None;
+                    }
+                    if !seen.insert(exe.clone()) {
+                        return None;
+                    }
+                    Some(ProfileMapEntry {
+                        profile_id: m.profile_id,
+                        exe_name: exe,
+                    })
                 })
-            })
-            .collect();
-        s.profile_map = cleaned;
-        self.store.save(&s)?;
-        Ok(s.clone())
+                .collect();
+            s.profile_map = cleaned;
+            Ok(())
+        })
     }
 
     /// Applies a profile right now: the buffer window changes live on the
     /// running engine, while fps/bitrate/codec are persisted and take effect on
     /// the next engine start (the settings panel restarts it automatically).
     pub fn apply_profile(&self, profile_id: &str) -> Result<Settings, String> {
-        let mut s = self.settings.write();
-        let profile = s
-            .profile_by_id(profile_id)
-            .cloned()
-            .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
-        s.apply_profile_values(&profile);
-        self.engine.set_buffer_seconds(s.buffer_seconds);
-        self.store.save(&s)?;
-        Ok(s.clone())
+        let settings = self.edit_settings(|s| {
+            let profile = s
+                .profile_by_id(profile_id)
+                .cloned()
+                .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
+            s.apply_profile_values(&profile);
+            Ok(())
+        })?;
+        self.engine.set_buffer_seconds(settings.buffer_seconds);
+        Ok(settings)
     }
 
     // -----------------------------------------------------------------------
@@ -678,7 +697,7 @@ impl SettingsPatch {
     /// while armed.
     ///
     /// Everything else (buffer window, volumes, topmost, privacy, output
-    /// folder) has a live path in [`PatchEffects`].
+    /// folder) applies live, see [`AppState::update_settings`].
     pub fn affects_encoder(&self) -> bool {
         self.target_fps.is_some()
             || self.bitrate_kbps.is_some()
@@ -731,67 +750,15 @@ pub fn hotkey_conflict(patch: &SettingsPatch, current: &Settings) -> Result<(), 
     Ok(())
 }
 
-/// Side effects a patch implies. Collected so the pure value-update step stays
-/// testable and the engine/OS calls happen in one obvious place.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct PatchEffects {
-    /// New live ring length (already clamped), if the patch changed it.
-    pub live_buffer_seconds: Option<u32>,
-    /// New audio mix (already clamped), if either volume changed.
-    pub volumes: Option<(u32, u32)>,
-    /// New output folder, if the patch changed it.
-    pub output_dir: Option<std::path::PathBuf>,
-    /// Desired topmost flag, if the patch changed it.
-    pub topmost: Option<bool>,
-    /// Desired privacy gate, if privacy mode was toggled on.
-    pub privacy_gate_on: Option<bool>,
-}
-
-impl PatchEffects {
-    pub fn apply(
-        &self,
-        engine: &CaptureEngine,
-        apply_topmost: &mut dyn FnMut(bool),
-    ) -> Result<(), String> {
-        if let Some(seconds) = self.live_buffer_seconds {
-            engine.set_buffer_seconds(seconds);
-        }
-        if let Some((game, mic)) = self.volumes {
-            engine.set_audio_volumes(game, mic);
-        }
-        if let Some(dir) = self.output_dir.as_ref() {
-            // Follow the new folder on the running engine so the next flush
-            // lands where the gallery is scanning, without a restart.
-            engine.set_output_dir(dir.clone());
-        }
-        if let Some(topmost) = self.topmost {
-            apply_topmost(topmost);
-        }
-        if let Some(on) = self.privacy_gate_on {
-            // If privacy just turned on while no game is focused, gate the
-            // engine immediately instead of waiting for the next 2 s poll.
-            // Turning it off un-gates right away too.
-            engine.set_privacy_gate(if on { privacy_should_gate() } else { false });
-        }
-        Ok(())
-    }
-}
-
-/// Applies every field of `patch` to `settings` with the original clamps, and
-/// reports the side effects the caller must perform.
+/// Applies every field of `patch` to `settings` with the original clamps. Side
+/// effects are [`AppState::update_settings`]' job.
 ///
 /// The one failure mode is the output folder: it is created here before the
 /// path is stored, so a patch that changes it fails instead of persisting a
 /// folder the engine cannot write to.
-pub fn apply_patch_values(
-    patch: &SettingsPatch,
-    settings: &mut Settings,
-) -> Result<PatchEffects, String> {
-    let mut effects = PatchEffects::default();
-
+pub fn apply_patch_values(patch: &SettingsPatch, settings: &mut Settings) -> Result<(), String> {
     if let Some(v) = patch.buffer_seconds {
         settings.buffer_seconds = v.clamp(5, 600);
-        effects.live_buffer_seconds = Some(settings.buffer_seconds);
     }
     if let Some(v) = patch.target_fps {
         settings.target_fps = v.clamp(24, 240);
@@ -826,7 +793,12 @@ pub fn apply_patch_values(
     if let Some(v) = patch.output_dir.as_ref() {
         std::fs::create_dir_all(v).map_err(|e| e.to_string())?;
         settings.output_dir = v.clone();
-        effects.output_dir = Some(std::path::PathBuf::from(v.as_str()));
+    }
+    if let Some(v) = patch.hotkey_save.as_ref() {
+        settings.hotkey_save = v.clone();
+    }
+    if let Some(v) = patch.hotkey_toggle.as_ref() {
+        settings.hotkey_toggle = v.clone();
     }
     if let Some(v) = patch.open_trimmer_after_save {
         settings.open_trimmer_after_save = v;
@@ -842,22 +814,12 @@ pub fn apply_patch_values(
     }
     if let Some(v) = patch.always_on_top {
         settings.always_on_top = v;
-        effects.topmost = Some(v);
     }
     if let Some(v) = patch.auto_switch_profiles {
         settings.auto_switch_profiles = v;
     }
     if let Some(v) = patch.launch_at_startup {
-        // Registry Run key lives with the OS; keep it in sync with the setting
-        // so a corrupt settings.json can never leave an unwanted autostart.
         settings.launch_at_startup = v;
-        if v {
-            crate::platform::autostart::set(std::env::current_exe().ok().as_deref())
-                .map_err(|e| format!("could not enable launch at startup: {e}"))?;
-        } else {
-            crate::platform::autostart::set(None)
-                .map_err(|e| format!("could not disable launch at startup: {e}"))?;
-        }
     }
     if let Some(v) = patch.auto_cleanup_days {
         settings.auto_cleanup_days = v;
@@ -875,20 +837,15 @@ pub fn apply_patch_values(
     }
     if let Some(v) = patch.privacy_pause_when_unfocused {
         settings.privacy_pause_when_unfocused = v;
-        effects.privacy_gate_on = Some(v);
     }
     if let Some(v) = patch.game_volume {
         settings.game_volume = v.clamp(0, 100);
-        effects.volumes = Some((settings.game_volume, settings.mic_volume));
     }
     if let Some(v) = patch.mic_volume {
         settings.mic_volume = v.clamp(0, 100);
-        effects.volumes = Some((settings.game_volume, settings.mic_volume));
     }
     if let Some(v) = patch.adaptive_eco {
         settings.adaptive_eco = v;
-        // Re-evaluate immediately so enabling ECO reacts now, not at the next
-        // poll. The caller applies the resulting buffer change.
     }
     if let Some(v) = patch.eco_battery_threshold_pct {
         settings.eco_battery_threshold_pct = v.clamp(5, 100);
@@ -897,7 +854,7 @@ pub fn apply_patch_values(
         settings.eco_ram_free_gbs = v.clamp(1, 32);
     }
 
-    Ok(effects)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1018,6 +975,7 @@ pub fn get_foreground_game() -> Option<ForegroundGame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::hotkeys::recorder::Recorder;
 
     fn defaults() -> Settings {
         Settings::default()
@@ -1049,6 +1007,22 @@ mod tests {
             dir.join("settings.json"),
             ClipMetaStore::load_from(dir.join("clip_meta.json")),
         )
+    }
+
+    /// Makes every later settings save fail.
+    fn break_saving(dir: &Path) {
+        std::fs::create_dir(dir.join("settings.json.tmp")).unwrap();
+    }
+
+    fn hotkeys(os: &Recorder) -> Registered {
+        let (hotkeys, problem) =
+            Registered::install_with(Some(Box::new(os.clone())), "Alt+C", "Alt+Shift+C");
+        assert_eq!(problem, None);
+        hotkeys
+    }
+
+    fn update(state: &AppState, patch: SettingsPatch) -> Result<Settings, String> {
+        state.update_settings(patch, &mut hotkeys(&Recorder::default()), &mut |_| Ok(()))
     }
 
     #[test]
@@ -1162,7 +1136,7 @@ mod tests {
             eco_ram_free_gbs: Some(99),
             ..Default::default()
         };
-        let effects = apply_patch_values(&patch, &mut s).unwrap();
+        apply_patch_values(&patch, &mut s).unwrap();
 
         assert_eq!(s.buffer_seconds, 5);
         assert_eq!(s.target_fps, 240);
@@ -1174,10 +1148,6 @@ mod tests {
         assert_eq!(s.mic_volume, 100);
         assert_eq!(s.eco_battery_threshold_pct, 5);
         assert_eq!(s.eco_ram_free_gbs, 32);
-
-        // ...and the engine-facing side effects carry the clamped values.
-        assert_eq!(effects.live_buffer_seconds, Some(5));
-        assert_eq!(effects.volumes, Some((100, 100)));
     }
 
     #[test]
@@ -1227,7 +1197,7 @@ mod tests {
             );
         }
 
-        // These all have a live path in `PatchEffects`.
+        // These all apply live.
         let live = SettingsPatch {
             buffer_seconds: Some(30),
             game_volume: Some(50),
@@ -1241,28 +1211,20 @@ mod tests {
     }
 
     #[test]
-    fn a_patch_without_numeric_fields_produces_no_side_effects() {
+    fn a_patch_only_touches_the_fields_it_names() {
         let mut s = defaults();
         let patch = SettingsPatch {
             codec: Some(Codec::Hevc),
             ..Default::default()
         };
-        let effects = apply_patch_values(&patch, &mut s).unwrap();
-        assert_eq!(effects, PatchEffects::default());
-        assert_eq!(s.codec, Codec::Hevc);
-    }
-
-    #[test]
-    fn topmost_and_privacy_are_reported_as_effects() {
-        let mut s = defaults();
-        let patch = SettingsPatch {
-            always_on_top: Some(true),
-            privacy_pause_when_unfocused: Some(false),
-            ..Default::default()
-        };
-        let effects = apply_patch_values(&patch, &mut s).unwrap();
-        assert_eq!(effects.topmost, Some(true));
-        assert_eq!(effects.privacy_gate_on, Some(false));
+        apply_patch_values(&patch, &mut s).unwrap();
+        assert_eq!(
+            s,
+            Settings {
+                codec: Codec::Hevc,
+                ..defaults()
+            }
+        );
     }
 
     #[test]
@@ -1274,9 +1236,8 @@ mod tests {
             hud_enabled: Some(true),
             ..Default::default()
         };
-        let effects = apply_patch_values(&patch, &mut s).unwrap();
+        apply_patch_values(&patch, &mut s).unwrap();
         assert!(s.hud_enabled);
-        assert_eq!(effects, PatchEffects::default());
     }
 
     #[test]
@@ -1350,6 +1311,122 @@ mod tests {
         let state = open_in(&dir);
         assert_eq!(std::fs::read(&path).unwrap(), marked);
         assert_eq!(state.settings_problem, None);
+    }
+
+    // ------------------------------------------------------- settings
+
+    #[test]
+    fn a_failed_save_undoes_the_whole_patch() {
+        let (state, dir) = temp_state("undo");
+        let os = Recorder::default();
+        let mut hotkeys = hotkeys(&os);
+        let before = state.settings_snapshot();
+        let file = std::fs::read(dir.join("settings.json")).unwrap();
+        break_saving(&dir);
+
+        let mut autostart = Vec::new();
+        let result = state.update_settings(
+            SettingsPatch {
+                buffer_seconds: Some(120),
+                game_volume: Some(10),
+                hotkey_save: Some("Ctrl+Alt+F9".into()),
+                hotkey_toggle: Some("Ctrl+Alt+F10".into()),
+                launch_at_startup: Some(true),
+                ..Default::default()
+            },
+            &mut hotkeys,
+            &mut |on| {
+                autostart.push(on);
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(state.settings_snapshot(), before);
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), file);
+        assert!(os.holds("Alt+C") && os.holds("Alt+Shift+C"));
+        assert!(!os.holds("Ctrl+Alt+F9") && !os.holds("Ctrl+Alt+F10"));
+        assert_eq!(autostart, [true, false], "switched on, then back off");
+        assert_ne!(state.engine.config().game_volume, 10);
+    }
+
+    #[test]
+    fn a_step_that_fails_midway_undoes_the_earlier_ones() {
+        let (state, _dir) = temp_state("midway");
+        let before = state.settings_snapshot();
+
+        // The second combo belongs to another app.
+        let os = Recorder::with_taken(&["Ctrl+Alt+F10"]);
+        let mut keys = hotkeys(&os);
+        let patch = SettingsPatch {
+            codec: Some(Codec::Hevc),
+            hotkey_save: Some("Ctrl+Alt+F9".into()),
+            hotkey_toggle: Some("Ctrl+Alt+F10".into()),
+            ..Default::default()
+        };
+        assert!(state
+            .update_settings(patch, &mut keys, &mut |_| Ok(()))
+            .is_err());
+        assert_eq!(state.settings_snapshot(), before);
+        assert!(os.holds("Alt+C") && !os.holds("Ctrl+Alt+F9"));
+
+        // The registry is locked. There is nothing to undo there.
+        let mut calls = 0;
+        let patch = SettingsPatch {
+            hotkey_save: Some("Ctrl+Alt+F9".into()),
+            launch_at_startup: Some(true),
+            ..Default::default()
+        };
+        assert!(state
+            .update_settings(patch, &mut keys, &mut |_| {
+                calls += 1;
+                Err("locked".into())
+            })
+            .is_err());
+        assert_eq!(calls, 1);
+        assert_eq!(state.settings_snapshot(), before);
+        assert!(os.holds("Alt+C") && !os.holds("Ctrl+Alt+F9"));
+
+        // A later, unrelated change must not carry any of it to disk.
+        let saved = update(
+            &state,
+            SettingsPatch {
+                mic_volume: Some(50),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saved,
+            Settings {
+                mic_volume: 50,
+                ..before
+            }
+        );
+    }
+
+    #[test]
+    fn a_saved_patch_reaches_the_file_the_engine_and_the_hotkeys() {
+        let (state, dir) = temp_state("applied");
+        let os = Recorder::default();
+        let mut hotkeys = hotkeys(&os);
+        state
+            .update_settings(
+                SettingsPatch {
+                    buffer_seconds: Some(120),
+                    hotkey_toggle: Some("Ctrl+Alt+F10".into()),
+                    ..Default::default()
+                },
+                &mut hotkeys,
+                &mut |_| panic!("the patch does not mention autostart"),
+            )
+            .unwrap();
+        assert_eq!(state.engine.config().buffer_seconds, 120);
+        // The combo went to the action the patch named.
+        assert!(os.holds("Alt+C") && os.holds("Ctrl+Alt+F10"));
+        assert!(!os.holds("Alt+Shift+C"));
+        let reopened = open_in(&dir).settings_snapshot();
+        assert_eq!(reopened, state.settings_snapshot());
     }
 
     // ------------------------------------------------------- retention
