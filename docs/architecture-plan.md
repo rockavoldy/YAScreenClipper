@@ -14,7 +14,9 @@ The basic design stays: a synchronous engine, pure policy code, one GPUI window.
 
 Finish phase 4 before restoring the HUD or trimmer. Both would add more writers to the same state.
 
-## Decisions needed
+## Decisions
+
+All three were settled on 2026-12-30, each as recommended.
 
 1. **How do we decide that an app is a game?** Recommended: a user override first, then a built-in list of common non-games, then whether the window fills its monitor.
 2. **What should privacy mode do when it can't tell?** Today it keeps recording, so that `Alt+C` still works in a game it failed to detect. Recommended: keep that when the foreground query fails, but pause for any app we can identify and don't classify as a game.
@@ -148,13 +150,15 @@ Settings, ECO and engine start all write the live buffer length. Re-arming or re
 
 ## Phase 3: define a game
 
+Code written 2026-12-30. The window measurement still needs a check on Windows with real games: exclusive fullscreen, borderless, elevated, and a second monitor.
+
 Today only Explorer and YAScreenClipper itself [count as "not a game"](../src/policy/privacy.rs#L91), and that rule is written three times. Auto-save on game exit has no check at all, so it fires after leaving any app that had focus for 10 seconds.
 
-- [ ] Add `src/policy/game.rs`, a pure classifier that returns game, not a game, or unknown.
-- [ ] Use it for the privacy gate, the check that blocks saves in privacy mode, auto-save and per-game folders.
-- [ ] Keep `safe_to_raise` separate. It asks whether raising the window is safe, which is a different question.
-- [ ] Store user overrides in a new settings field with a serde default.
-- [ ] Restore the stronger privacy description once it is true.
+- [x] Add `src/policy/game.rs`, a pure classifier that returns game, not a game, or unknown.
+- [x] Use it for the privacy gate, the check that blocks saves in privacy mode, auto-save and per-game folders.
+- [x] Keep `safe_to_raise` separate. It asks whether raising the window is safe, which is a different question.
+- [x] Store user overrides in a new settings field with a serde default.
+- [x] Restore the stronger privacy description once it is true. (It says "within 5 s of leaving": the gate waits that long so that a quick alt-tab doesn't wipe the buffer.)
 
 **Done when** tests cover a browser, a borderless game, an elevated game and a failed query for each feature.
 

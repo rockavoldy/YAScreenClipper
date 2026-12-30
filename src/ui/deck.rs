@@ -34,6 +34,7 @@ use gpui_kit::component::input::InputEvent;
 use gpui_kit::AppContext as _;
 use gpui_kit::*;
 
+use crate::foreground::ForegroundApp;
 use crate::media::recorder::EngineStats;
 use crate::platform::hotkeys::HotkeyAction;
 use crate::power::PowerState;
@@ -97,6 +98,9 @@ pub struct Deck {
     pub stats: EngineStats,
     pub settings: crate::settings::Settings,
     pub power: Option<PowerState>,
+    /// Apps that had focus lately, newest first. The settings page lists them
+    /// so the user can correct what counts as a game.
+    pub recent_apps: Vec<ForegroundApp>,
     /// Last event, rendered as a one-line status strip. `None` renders as
     /// "Ready" so the strip keeps a stable height instead of shifting layout.
     pub status: Option<Status>,
@@ -171,6 +175,7 @@ impl Deck {
             stats,
             settings,
             power: None,
+            recent_apps: Vec::new(),
             status: None,
             recording_hotkey: None,
             busy: false,
@@ -267,6 +272,10 @@ impl Deck {
 
     pub fn on_power_snapshot(&mut self, power: PowerState) {
         self.power = Some(power);
+    }
+
+    pub fn on_foreground_app(&mut self, app: ForegroundApp) {
+        crate::ui::settings::remember_app(&mut self.recent_apps, app);
     }
 
     /// A save finished. Records it on the status line.

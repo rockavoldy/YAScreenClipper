@@ -18,6 +18,16 @@ IPC layer are gone.
 
 ### Changed
 
+- **Only games count as games.** Anything except Explorer and YAScreenClipper used
+  to count, so privacy mode recorded browsers and chat apps, auto-save fired after
+  leaving any app, and every app got its own clip folder. Now an app counts as a
+  game when its window fills the monitor and it isn't a common non-game such as a
+  browser. Settings → Games lists recent apps, says what each one counts as, and
+  lets you override it (new `gameOverrides` field). A game that runs in a window
+  needs that once. If Windows can't identify the focused app, privacy mode keeps
+  recording, so `Alt+C` still works.
+- **Auto-save on game exit survives a brief gap.** Windows often reports no focused
+  window while a fullscreen game closes, and the save was skipped then.
 - **Native UI (gpui-kit 1.2 / gpui 0.3).** One window, one Rust view tree.
   No WebView2 runtime, no Node build step, no IPC bridge. The release artifact
   is a single `yascreenclipper.exe` plus the usual NSIS/MSI installers.
@@ -137,9 +147,7 @@ IPC layer are gone.
   and system audio used to stay in memory while capture was paused, and the pause
   took about 6 seconds to start after launch. The gate is now set before the
   engine starts and checked where packets are stored, for audio and video. Audio
-  no longer grows without limit when there is no video. The setting now describes
-  what it does: it pauses on the desktop and in YAScreenClipper, and other apps
-  are still recorded.
+  no longer grows without limit when there is no video.
 - **A longer buffer takes effect while armed.** The memory limit stayed at the
   size of the old buffer, so going from 60 s to 300 s held only about 95 s.
 - **Hotkeys recover from a conflict at startup.** Each one is registered on its

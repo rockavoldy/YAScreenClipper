@@ -35,6 +35,16 @@ pub struct ProfileMapEntry {
     pub exe_name: String,
 }
 
+/// The user's own answer to "is this app a game?", which beats every guess in
+/// [`crate::policy::game`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GameOverride {
+    /// Lowercase executable name, e.g. "cs2.exe".
+    pub exe_name: String,
+    pub is_game: bool,
+}
+
 /// Everything the user can change.
 ///
 /// `serde(default)` on the whole struct: a key missing from the file takes its
@@ -80,8 +90,9 @@ pub struct Settings {
     pub autosave_on_game_exit: bool,
     /// Show the small always-on-top recording indicator while armed.
     pub hud_enabled: bool,
-    /// Privacy mode: while the desktop or YAScreenClipper itself has focus, the
-    /// buffer is cleared and nothing is stored. Other apps are still recorded.
+    /// Privacy mode: while anything but a game has focus, the buffer is cleared
+    /// and nothing is stored. If Windows can't identify the focused app,
+    /// recording goes on, see [`crate::policy::game`].
     pub privacy_pause_when_unfocused: bool,
     /// System (game) audio volume in the mix, 0-100. Applies live.
     pub game_volume: u32,
@@ -97,6 +108,8 @@ pub struct Settings {
     /// Last user-dragged HUD position (physical screen coords). `None` means
     /// auto-anchor to the deck's bottom-right corner on show.
     pub hud_position: Option<(i32, i32)>,
+    /// Apps the user has marked as a game or not a game.
+    pub game_overrides: Vec<GameOverride>,
 }
 
 impl Default for CaptureProfile {
@@ -149,6 +162,7 @@ impl Default for Settings {
             eco_battery_threshold_pct: 30,
             eco_ram_free_gbs: 4,
             hud_position: None,
+            game_overrides: Vec::new(),
         }
     }
 }
@@ -210,8 +224,7 @@ impl Settings {
         if !self.auto_switch_profiles {
             return None;
         }
-        let game = foreground::get_foreground_game()?;
-        self.profile_for_exe(&game.exe)
+        self.profile_for_exe(&foreground::foreground_exe()?)
     }
 
     /// Copies a profile's capture values into the global settings.

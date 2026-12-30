@@ -25,8 +25,11 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::foreground::ForegroundApp;
 use crate::media::recorder::RateControl;
+use crate::policy::game::{basis, is_shell, user_choice, Basis};
 use crate::power::PowerState;
+use crate::settings::GameOverride;
 use crate::state::SettingsPatch;
 use crate::platform::hotkeys::HotkeyAction;
 use crate::ui::deck::Deck;
@@ -462,7 +465,7 @@ impl Deck {
             .child(self.toggle_row(
                 palette,
                 "Organise by game",
-                "Save each clip into a subfolder named after the game.",
+                "Save clips of games into a subfolder named after the game.",
                 settings.organize_by_game,
                 cx,
                 |deck, value, cx| {
@@ -543,7 +546,7 @@ impl Deck {
             .child(self.toggle_row(
                 palette,
                 "Privacy mode",
-                "Pause while the desktop or YAScreenClipper has focus. Other apps are still recorded.",
+                "Record only while a game has focus. The buffer is cleared 5 s after you leave it.",
                 settings.privacy_pause_when_unfocused,
                 cx,
                 |deck, value, cx| {
@@ -604,6 +607,8 @@ impl Deck {
                     )
                 },
             ))
+            // --- games -----------------------------------------------------
+            .child(self.section(palette, "GAMES", self.games_list(palette, cx)))
             // --- maintenance ---------------------------------------------
             .child(self.section(
                 palette,
@@ -969,6 +974,100 @@ impl Deck {
             )
     }
 
+    /// The apps seen lately plus every app the user has marked, each with what
+    /// it counts as and a way to change that.
+    fn games_list(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let overrides = &self.settings.game_overrides;
+        let rows: Vec<_> = listed_apps(&self.recent_apps, overrides)
+            .into_iter()
+            .map(|app| {
+                let choice = user_choice(&app.exe, overrides);
+                let note = basis_note(basis(Some(&app), overrides));
+                self.game_row(palette, app.exe, note, choice, cx)
+            })
+            .collect();
+        let hint = if rows.is_empty() {
+            "Switch to an app once and it appears here."
+        } else {
+            "Privacy mode, auto-save and game folders follow this. Auto means fullscreen apps count as games, except common ones like browsers."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(rows)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child(hint),
+            )
+    }
+
+    fn game_row(
+        &self,
+        palette: Palette,
+        exe: String,
+        note: &'static str,
+        choice: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let options = [("Auto", None), ("Game", Some(true)), ("Not a game", Some(false))];
+        let buttons: Vec<_> = options
+            .into_iter()
+            .map(|(label, pick)| {
+                let target = exe.clone();
+                self.preset_button(
+                    palette,
+                    format!("game-{}-{}", slug(&exe), slug(label)),
+                    label.to_string(),
+                    choice == pick,
+                    cx,
+                    move |deck, cx| deck.set_game_override(&target, pick, cx),
+                )
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text)
+                            .truncate()
+                            .child(exe),
+                    )
+                    .child(
+                        div()
+                            .font_family(crate::ui::theme::MONO)
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child(note),
+                    ),
+            )
+            .child(div().flex().flex_row().gap_1().children(buttons))
+    }
+
+    fn set_game_override(&mut self, exe: &str, pick: Option<bool>, cx: &mut Context<Self>) {
+        self.apply_patch(
+            SettingsPatch {
+                game_overrides: Some(with_choice(&self.settings.game_overrides, exe, pick)),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
     fn power_telemetry(
         &self,
         palette: Palette,
@@ -1083,6 +1182,61 @@ pub fn slider_state(
         .default_value(value as f32)
 }
 
+/// How many recently focused apps the settings page offers.
+const RECENT_APPS: usize = 5;
+
+/// Puts `app` at the front of the recent list. The desktop and our own window
+/// are left out: they can never be games.
+pub(crate) fn remember_app(recent: &mut Vec<ForegroundApp>, app: ForegroundApp) {
+    if is_shell(&app.exe) {
+        return;
+    }
+    recent.retain(|a| a.exe != app.exe);
+    recent.insert(0, app);
+    recent.truncate(RECENT_APPS);
+}
+
+/// Recent apps, then apps the user marked that were not seen lately. Those may
+/// be the ones to unmark.
+fn listed_apps(recent: &[ForegroundApp], overrides: &[GameOverride]) -> Vec<ForegroundApp> {
+    let mut apps = recent.to_vec();
+    for o in overrides {
+        if !apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&o.exe_name)) {
+            apps.push(ForegroundApp {
+                exe: o.exe_name.clone(),
+                fills_monitor: None,
+            });
+        }
+    }
+    apps
+}
+
+/// `overrides` with the user's pick for `exe` applied. `None` goes back to
+/// automatic.
+fn with_choice(overrides: &[GameOverride], exe: &str, pick: Option<bool>) -> Vec<GameOverride> {
+    let mut next: Vec<_> = overrides
+        .iter()
+        .filter(|o| !o.exe_name.eq_ignore_ascii_case(exe))
+        .cloned()
+        .collect();
+    next.extend(pick.map(|is_game| GameOverride {
+        exe_name: exe.to_ascii_lowercase(),
+        is_game,
+    }));
+    next
+}
+
+fn basis_note(basis: Basis) -> &'static str {
+    match basis {
+        Basis::UserChoice { is_game: true } => "Game: your choice",
+        Basis::UserChoice { is_game: false } => "Not a game: your choice",
+        Basis::FillsMonitor => "Game: fills the screen",
+        Basis::Windowed => "Not a game: runs in a window",
+        Basis::KnownNonGame | Basis::Shell => "Not a game: known app",
+        Basis::NoAnswer => "Unknown: could not read its window",
+    }
+}
+
 /// Click-to-cycle retention values, matching `CLEANUP_PRESETS` plus OFF.
 const RETENTION_DAYS: [u32; 5] = [0, 7, 14, 30, 60];
 
@@ -1185,6 +1339,48 @@ mod tests {
         assert_eq!(retention_label(0), "Keep all");
         assert_eq!(retention_label(7), "7 days");
         assert_eq!(retention_label(60), "60 days");
+    }
+
+    fn app(exe: &str) -> ForegroundApp {
+        ForegroundApp {
+            exe: exe.into(),
+            fills_monitor: Some(true),
+        }
+    }
+
+    #[test]
+    fn recent_apps_are_newest_first_without_repeats_or_the_desktop() {
+        let mut recent = Vec::new();
+        for exe in ["a.exe", "b.exe", "explorer.exe", "a.exe", "yascreenclipper.exe"] {
+            remember_app(&mut recent, app(exe));
+        }
+        let names: Vec<_> = recent.iter().map(|a| a.exe.as_str()).collect();
+        assert_eq!(names, ["a.exe", "b.exe"]);
+
+        for i in 0..20 {
+            remember_app(&mut recent, app(&format!("{i}.exe")));
+        }
+        assert_eq!(recent.len(), RECENT_APPS);
+        assert_eq!(recent[0].exe, "19.exe");
+    }
+
+    #[test]
+    fn a_marked_app_stays_listed_so_it_can_be_unmarked() {
+        let marked = with_choice(&[], "Old.exe", Some(true));
+        let listed = listed_apps(&[app("a.exe")], &marked);
+        let names: Vec<_> = listed.iter().map(|a| a.exe.as_str()).collect();
+        assert_eq!(names, ["a.exe", "old.exe"]);
+        // Listed once when it is also recent.
+        assert_eq!(listed_apps(&[app("old.exe")], &marked).len(), 1);
+    }
+
+    #[test]
+    fn picking_replaces_the_old_choice_and_auto_removes_it() {
+        let game = with_choice(&[], "a.exe", Some(true));
+        let not = with_choice(&game, "A.EXE", Some(false));
+        assert_eq!(not.len(), 1);
+        assert_eq!(user_choice("a.exe", &not), Some(false));
+        assert!(with_choice(&not, "a.exe", None).is_empty());
     }
 
     #[test]

@@ -25,15 +25,16 @@ use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::clipmeta::{ClipMetaEntry, ClipMetaStore};
-use crate::foreground::ForegroundGame;
+use crate::foreground::{foreground_app, foreground_exe, ForegroundApp};
 use crate::media::library::{self, ClipMetadata};
 use crate::media::recorder::{
     enumerate_monitors, CaptureEngine, ClipWriteResult, Codec, EngineStats, MonitorInfo,
     RateControl, RecorderConfig,
 };
 use crate::platform::hotkeys::{HotkeyAction, Registered};
+use crate::policy::game::{basis, classify, AppKind, Basis};
 use crate::settings::{
-    CaptureProfile, LoadedSettings, ProfileMapEntry, Settings, SettingsStore,
+    CaptureProfile, GameOverride, LoadedSettings, ProfileMapEntry, Settings, SettingsStore,
 };
 
 /// How long quitting may wait for the engine and a running save. Quitting runs
@@ -130,9 +131,10 @@ impl AppState {
     /// engine starts: the 2 s poll needs several seconds to notice the desktop,
     /// and everything until then would be recorded.
     fn prime_privacy_gate(&self) {
-        let enabled = self.settings.read().privacy_pause_when_unfocused;
-        self.engine
-            .set_privacy_gate(enabled && privacy_should_gate());
+        let settings = self.settings.read();
+        let gate = settings.privacy_pause_when_unfocused
+            && classify(foreground_app().as_ref(), &settings.game_overrides).pauses_privacy_mode();
+        self.engine.set_privacy_gate(gate);
     }
 
     /// Initialises DXGI Desktop Duplication + the hardware encoder and starts
@@ -210,18 +212,23 @@ impl AppState {
     /// without reconfiguring the engine. `game_override` is used by the
     /// auto-save-on-game-exit flow: the game that just lost focus is tagged
     /// even though it is no longer the foreground process at flush time.
+    ///
+    /// Privacy mode never saves anything but gameplay. The ring is usually empty
+    /// then anyway, so this fails with an actionable message instead of a bare
+    /// "empty buffer".
     pub fn save_instant_replay(
         &self,
         max_seconds: Option<f32>,
         trigger: SaveTrigger,
         game_override: Option<String>,
     ) -> Result<SaveOutcome, String> {
-        // Privacy mode: never save desktop content. If no game has focus the
-        // ring is empty anyway — fail with an actionable message instead of a
-        // bare "empty buffer".
-        if let Some(msg) = privacy_blocked_message(self, game_override.as_deref()) {
-            return Err(msg);
-        }
+        let folder = {
+            let settings = self.settings.read();
+            match game_override {
+                Some(exe) => folder_for(&settings, &exe, AppKind::Game),
+                None => save_folder(&settings, foreground_app().as_ref())?,
+            }
+        };
 
         // The guard is real, not decoration: two Alt+C presses must not race
         // the encoder.
@@ -232,8 +239,7 @@ impl AppState {
 
         // Per-game organisation: route the flush into output_dir/<game>/. The
         // subfolder is recomputed on every save so it can never go stale.
-        let game_folder = resolve_game_folder(self, game_override.as_deref());
-        self.engine.set_output_subfolder(game_folder.clone());
+        self.engine.set_output_subfolder(folder.clone());
 
         let result: ClipWriteResult = self
             .engine
@@ -260,7 +266,7 @@ impl AppState {
             height: result.height,
             fps: result.fps,
             has_audio: result.has_audio,
-            game: game_folder,
+            game: folder,
             thumbnail,
             favorite: false,
             tags: Vec::new(),
@@ -695,6 +701,8 @@ pub struct SettingsPatch {
     pub adaptive_eco: Option<bool>,
     pub eco_battery_threshold_pct: Option<u32>,
     pub eco_ram_free_gbs: Option<u32>,
+    /// Replaces the whole list.
+    pub game_overrides: Option<Vec<GameOverride>>,
 }
 
 impl SettingsPatch {
@@ -860,6 +868,9 @@ pub fn apply_patch_values(patch: &SettingsPatch, settings: &mut Settings) -> Res
     if let Some(v) = patch.eco_ram_free_gbs {
         settings.eco_ram_free_gbs = v.clamp(1, 32);
     }
+    if let Some(v) = patch.game_overrides.as_ref() {
+        settings.game_overrides = v.clone();
+    }
 
     Ok(())
 }
@@ -868,14 +879,9 @@ pub fn apply_patch_values(patch: &SettingsPatch, settings: &mut Settings) -> Res
 // Policy helpers (ported verbatim, including the comments' intent)
 // ---------------------------------------------------------------------------
 
-/// Sanitises a foreground exe into a safe per-game folder name. Returns `None`
-/// for our own process so pressing `Alt+C` on the deck never creates a
-/// "yascreenclipper" folder.
+/// Sanitises an executable name into a safe folder name.
 pub fn game_folder_name(exe: &str) -> Option<String> {
     let exe = exe.to_ascii_lowercase();
-    if exe.starts_with("yascreenclipper") {
-        return None;
-    }
     let stem = match exe.rfind('.') {
         Some(i) if i > 0 => &exe[..i],
         _ => exe.as_str(),
@@ -894,55 +900,33 @@ pub fn game_folder_name(exe: &str) -> Option<String> {
     if name.is_empty() { None } else { Some(name) }
 }
 
-/// Resolves the per-game subfolder for the next flush: the game in the
-/// foreground, or `game_override` when the caller already knows the game (the
-/// auto-save-on-game-exit flow). Returns `None` when per-game organisation is
-/// off or no game applies — the clip then lands in the output root.
-pub fn resolve_game_folder(state: &AppState, game_override: Option<&str>) -> Option<String> {
-    let s = state.settings.read();
-    if !s.organize_by_game {
-        return None;
+/// Where a clip saved while `app` has focus goes: a per-game folder, or `None`
+/// for the output root. `Err` is the message to show when privacy mode refuses
+/// the save, because it would hold something other than gameplay.
+pub fn save_folder(
+    settings: &Settings,
+    app: Option<&ForegroundApp>,
+) -> Result<Option<String>, String> {
+    let basis = basis(app, &settings.game_overrides);
+    let kind = basis.kind();
+    if settings.privacy_pause_when_unfocused && kind.pauses_privacy_mode() {
+        let next = match app {
+            Some(app) if basis != Basis::Shell => {
+                format!("If {} is one, mark it as a game in Settings.", app.exe)
+            }
+            _ => "Focus a game to record again.".to_string(),
+        };
+        return Err(format!(
+            "Privacy mode: nothing recorded — no game is focused. {next}"
+        ));
     }
-    if let Some(g) = game_override {
-        return game_folder_name(g);
-    }
-    crate::foreground::get_foreground_game().and_then(|g| game_folder_name(&g.exe))
+    Ok(app.and_then(|app| folder_for(settings, &app.exe, kind)))
 }
 
-/// The single source of truth for the privacy gate: pause only when the
-/// foreground is *positively* our own deck or the desktop. When the query
-/// returns `None` (elevated game, protected process, lock screen) we keep
-/// recording — breaking `Alt+C` for an undetected game is worse than a rare
-/// ambiguous frame.
-///
-/// Uses the title-less [`crate::foreground::foreground_exe`] so it is safe on
-/// the main thread (no blocking `GetWindowTextW`).
-pub fn privacy_should_gate() -> bool {
-    match crate::foreground::foreground_exe() {
-        Some(e) => e.starts_with("yascreenclipper") || e.starts_with("explorer"),
-        None => false,
-    }
-}
-
-/// When privacy mode is on and the foreground is positively the desktop or our
-/// own deck, saving would flush desktop footage (or an empty buffer). Returns
-/// the message to surface, or `None` when saving is fine.
-pub fn privacy_blocked_message(state: &AppState, game_override: Option<&str>) -> Option<String> {
-    let s = state.settings.read();
-    if !s.privacy_pause_when_unfocused {
-        return None;
-    }
-    if game_override.is_some() {
-        return None; // auto-save tags a game that just lost focus: gameplay
-    }
-    if privacy_should_gate() {
-        Some(
-            "Privacy mode: nothing recorded — no game is focused. Focus a game to arm the buffer again."
-                .to_string(),
-        )
-    } else {
-        None
-    }
+fn folder_for(settings: &Settings, exe: &str, kind: AppKind) -> Option<String> {
+    (settings.organize_by_game && kind.is_game())
+        .then(|| game_folder_name(exe))
+        .flatten()
 }
 
 /// Whether raising the deck is safe. Raising the window mid-match
@@ -957,26 +941,12 @@ pub fn privacy_blocked_message(state: &AppState, game_override: Option<&str>) ->
 /// path *always* notifies and *additionally* raises when safe. Commented here
 /// so it does not read as a bug.
 pub fn safe_to_raise() -> bool {
-    let focused = crate::foreground::foreground_exe();
-    safe_to_raise_for(focused.as_deref())
+    safe_to_raise_for(foreground_exe().as_deref())
 }
 
 /// Pure helper so the rule can be unit-tested without a live foreground.
 pub fn safe_to_raise_for(focused_exe: Option<&str>) -> bool {
-    match focused_exe {
-        Some(exe) => {
-            let exe = exe.to_ascii_lowercase();
-            exe.starts_with("yascreenclipper") || exe.starts_with("explorer")
-        }
-        None => false,
-    }
-}
-
-/// The game currently in the foreground, if any. Blocking on Windows
-/// (`GetWindowTextW` can hang on a hung foreground app), so call it through
-/// `background_spawn`.
-pub fn get_foreground_game() -> Option<ForegroundGame> {
-    crate::foreground::get_foreground_game()
+    focused_exe.is_some_and(crate::policy::game::is_shell)
 }
 
 #[cfg(test)]
@@ -1047,11 +1017,66 @@ mod tests {
     fn game_folder_name_strips_extensions_and_sanitizes() {
         assert_eq!(game_folder_name("cs2.exe").as_deref(), Some("cs2"));
         assert_eq!(game_folder_name("Elden Ring.exe").as_deref(), Some("elden-ring"));
-        // Our own process never creates a folder.
-        assert_eq!(game_folder_name("yascreenclipper.exe"), None);
-        assert_eq!(game_folder_name("yascreenclipper_lib.exe"), None);
         // A name made only of separators sanitises to nothing.
         assert_eq!(game_folder_name("   .exe"), None);
+    }
+
+    /// (what, app, folder, refused in privacy mode)
+    fn focused_apps() -> [(&'static str, Option<ForegroundApp>, Option<&'static str>, bool); 6] {
+        let app = |exe: &str, fills_monitor| {
+            Some(ForegroundApp {
+                exe: exe.into(),
+                fills_monitor,
+            })
+        };
+        [
+            ("borderless game", app("cs2.exe", Some(true)), Some("cs2"), false),
+            ("elevated game", app("valorant.exe", Some(true)), Some("valorant"), false),
+            ("browser", app("chrome.exe", Some(true)), None, true),
+            ("our own window", app("yascreenclipper.exe", Some(false)), None, true),
+            ("window size unknown", app("cs2.exe", None), None, false),
+            ("failed query", None, None, false),
+        ]
+    }
+
+    #[test]
+    fn only_games_get_their_own_folder() {
+        for (what, app, folder, _) in focused_apps() {
+            assert_eq!(
+                save_folder(&defaults(), app.as_ref()),
+                Ok(folder.map(String::from)),
+                "{what}"
+            );
+            let flat = Settings {
+                organize_by_game: false,
+                ..defaults()
+            };
+            assert_eq!(save_folder(&flat, app.as_ref()), Ok(None), "{what}");
+        }
+    }
+
+    #[test]
+    fn privacy_mode_refuses_to_save_anything_known_not_to_be_a_game() {
+        let mut settings = Settings {
+            privacy_pause_when_unfocused: true,
+            ..defaults()
+        };
+        for (what, app, _, refused) in focused_apps() {
+            assert_eq!(save_folder(&settings, app.as_ref()).is_err(), refused, "{what}");
+        }
+
+        // The message says what to do about a wrong guess, and doing it works.
+        let app = ForegroundApp {
+            exe: "mygame.exe".into(),
+            fills_monitor: Some(false),
+        };
+        let message = save_folder(&settings, Some(&app)).unwrap_err();
+        assert!(message.contains("mygame.exe"), "{message}");
+        settings.game_overrides.push(GameOverride {
+            exe_name: "mygame.exe".into(),
+            is_game: true,
+        });
+        assert_eq!(save_folder(&settings, Some(&app)), Ok(Some("mygame".into())));
     }
 
     #[test]

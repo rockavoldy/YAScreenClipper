@@ -1,59 +1,88 @@
-//! Foreground-window detection — powers the per-game capture profiles.
+//! What the focused window is: its executable, and whether it fills its monitor.
 //!
-//! Reads the executable of the window that currently owns focus. The UI polls
-//! this at a low rate (2 s) and, when auto-switch is enabled, applies the
-//! capture profile mapped to that game. The call is cheap (one window handle +
-//! one process query) so a poll every couple of seconds costs nothing.
+//! Deciding whether that makes it a game is [`crate::policy::game`]'s job.
+//!
+//! Everything here is safe on the main thread. In particular nothing reads the
+//! window title: `GetWindowTextW` sends a message to the other process and
+//! blocks while a hung app ignores it.
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ForegroundGame {
+/// The focused app, as far as Windows will tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundApp {
     /// Lowercase executable name, e.g. "cs2.exe".
     pub exe: String,
-    /// Window title, e.g. "Counter-Strike 2".
-    pub title: String,
+    /// Whether the window covers its whole monitor without a title bar, like
+    /// fullscreen and borderless games do. `None` if it could not be measured.
+    pub fills_monitor: Option<bool>,
 }
 
 /// Best-effort. Returns `None` only when nothing can be focused (lock screen,
 /// UAC secure desktop) or the query genuinely fails — never as the normal
 /// answer for a running game, see [`exe_name_for_pid`].
-pub fn get_foreground_game() -> Option<ForegroundGame> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
-    let exe = foreground_exe()?;
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        let mut title_buf = [0u16; 256];
-        let title_len = GetWindowTextW(hwnd, &mut title_buf);
-        let title = String::from_utf16_lossy(&title_buf[..title_len.max(0) as usize]);
-        Some(ForegroundGame { exe, title })
-    }
+pub fn foreground_app() -> Option<ForegroundApp> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe { GetForegroundWindow() };
+    Some(ForegroundApp {
+        exe: exe_name_for_window(hwnd)?,
+        fills_monitor: window_fills_monitor(hwnd),
+    })
 }
 
 /// Lowercase exe name of the foreground process, if any.
-///
-/// Title-less on purpose: it resolves the name via the process snapshot and
-/// never calls `GetWindowTextW` (a cross-process message that blocks while a
-/// hung app ignores it), so it is safe to call from the main thread — the
-/// privacy gate in `update_settings` and the startup path use it for exactly
-/// that reason.
 pub fn foreground_exe() -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    exe_name_for_window(unsafe { GetForegroundWindow() })
+}
+
+fn exe_name_for_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    exe_name_for_pid(pid)
+}
+
+fn window_fills_monitor(hwnd: windows::Win32::Foundation::HWND) -> Option<bool> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetWindowLongW, GetWindowRect, IsZoomed, GWL_STYLE, WS_CAPTION,
     };
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() {
+        let mut window = RECT::default();
+        GetWindowRect(hwnd, &mut window).ok()?;
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
             return None;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
-        exe_name_for_pid(pid)
+        // With an auto-hidden taskbar an ordinary maximised window also covers
+        // the monitor. Its title bar gives it away.
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_title_bar = style & WS_CAPTION.0 == WS_CAPTION.0;
+        let maximised_normally = has_title_bar && IsZoomed(hwnd).as_bool();
+        Some(covers(&window, &info.rcMonitor) && !maximised_normally)
     }
+}
+
+fn covers(
+    window: &windows::Win32::Foundation::RECT,
+    monitor: &windows::Win32::Foundation::RECT,
+) -> bool {
+    window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
 }
 
 /// Resolves the (lowercase) executable name for a PID.
@@ -126,5 +155,33 @@ fn exe_name_for_pid(pid: u32) -> Option<String> {
         } else {
             Some(exe)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::covers;
+    use windows::Win32::Foundation::RECT;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn only_a_window_over_the_whole_monitor_covers_it() {
+        // A second monitor, left of the primary one.
+        let monitor = rect(-1920, 0, 0, 1080);
+        assert!(covers(&rect(-1920, 0, 0, 1080), &monitor));
+        // Some borderless games overshoot by a pixel.
+        assert!(covers(&rect(-1921, -1, 1, 1081), &monitor));
+        // Maximised above the taskbar.
+        assert!(!covers(&rect(-1928, -8, 8, 1040), &monitor));
+        // The right size, on the wrong monitor.
+        assert!(!covers(&rect(0, 0, 1920, 1080), &monitor));
     }
 }
