@@ -1,0 +1,335 @@
+//! Rolling buffer of encoded packets.
+//!
+//! Pure data structure: no Win32, no threads, no clock. The capture and audio
+//! threads push into it under one mutex, and the save path snapshots it.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use super::recorder::HNS_PER_SECOND;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+/// One encoded access unit. `data` is an `Arc<[u8]>` so a full-buffer snapshot
+/// is O(n) pointer copies rather than O(bytes) memcpy.
+#[derive(Clone)]
+pub struct EncodedPacket {
+    pub track: TrackKind,
+    pub data: Arc<[u8]>,
+    /// Presentation timestamp in 100 ns units on the shared engine clock.
+    pub pts_hns: i64,
+    pub duration_hns: i64,
+    pub keyframe: bool,
+    /// Bumped whenever the graphics device is recreated; the muxer never emits
+    /// packets from two different generations in one file.
+    pub generation: u32,
+}
+
+impl EncodedPacket {
+    #[inline]
+    fn heap_size(&self) -> usize {
+        self.data.len() + std::mem::size_of::<EncodedPacket>()
+    }
+}
+
+/// Fixed-duration FIFO of encoded packets.
+///
+/// Eviction is GOP aligned: we never leave a buffer whose first video packet is
+/// a delta frame, otherwise the flushed MP4 would start with macro-block soup.
+pub struct RollingRingBuffer {
+    video: VecDeque<EncodedPacket>,
+    audio: VecDeque<EncodedPacket>,
+    window_hns: i64,
+    hard_byte_cap: usize,
+    bytes: usize,
+}
+
+impl RollingRingBuffer {
+    pub fn new(window_seconds: u32, hard_byte_cap_mb: usize) -> Self {
+        Self {
+            video: VecDeque::with_capacity(window_seconds as usize * 120),
+            audio: VecDeque::with_capacity(window_seconds as usize * 60),
+            window_hns: window_seconds as i64 * HNS_PER_SECOND,
+            hard_byte_cap: hard_byte_cap_mb * 1024 * 1024,
+            bytes: 0,
+        }
+    }
+
+    pub fn set_window(&mut self, window_seconds: u32) {
+        self.window_hns = window_seconds as i64 * HNS_PER_SECOND;
+        self.prune();
+    }
+
+    pub fn push(&mut self, pkt: EncodedPacket) {
+        self.bytes += pkt.heap_size();
+        match pkt.track {
+            TrackKind::Video => self.video.push_back(pkt),
+            TrackKind::Audio => self.audio.push_back(pkt),
+        }
+        self.prune();
+    }
+
+    fn newest_pts(&self) -> i64 {
+        self.video.back().map(|p| p.pts_hns).unwrap_or(0)
+    }
+
+    /// Drop whole GOPs from the front until the window (and the hard byte cap)
+    /// is satisfied.
+    fn prune(&mut self) {
+        let newest = self.newest_pts();
+        let cutoff = newest - self.window_hns;
+
+        loop {
+            let over_time = self
+                .video
+                .front()
+                .map(|p| p.pts_hns < cutoff)
+                .unwrap_or(false);
+            let over_bytes = self.bytes > self.hard_byte_cap;
+            if !(over_time || over_bytes) || self.video.len() < 2 {
+                break;
+            }
+
+            // Pop the leading GOP: the current key frame plus every delta frame
+            // that depends on it.
+            if let Some(front) = self.video.pop_front() {
+                self.bytes -= front.heap_size().min(self.bytes);
+            }
+            while let Some(next) = self.video.front() {
+                if next.keyframe {
+                    break;
+                }
+                let p = self.video.pop_front().unwrap();
+                self.bytes -= p.heap_size().min(self.bytes);
+            }
+        }
+
+        // Audio is independent of GOPs, just clip to the oldest surviving video
+        // timestamp minus 200 ms of lead-in so the muxer can align cleanly.
+        let audio_cutoff = self
+            .video
+            .front()
+            .map(|p| p.pts_hns - HNS_PER_SECOND / 5)
+            .unwrap_or(i64::MIN);
+        while let Some(front) = self.audio.front() {
+            if front.pts_hns >= audio_cutoff {
+                break;
+            }
+            let p = self.audio.pop_front().unwrap();
+            self.bytes -= p.heap_size().min(self.bytes);
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn video_frames(&self) -> usize {
+        self.video.len()
+    }
+
+    pub fn span_seconds(&self) -> f32 {
+        match (self.video.front(), self.video.back()) {
+            (Some(a), Some(b)) => ((b.pts_hns + b.duration_hns - a.pts_hns) as f64
+                / HNS_PER_SECOND as f64) as f32,
+            _ => 0.0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.video.clear();
+        self.audio.clear();
+        self.bytes = 0;
+    }
+
+    /// Cheap snapshot used by the Alt+C flush. Only the newest `generation`
+    /// survives and the video track always starts on a key frame.
+    pub fn snapshot(&self, max_seconds: Option<f32>) -> (Vec<EncodedPacket>, Vec<EncodedPacket>) {
+        let generation = self.video.back().map(|p| p.generation).unwrap_or(0);
+        let newest = self.newest_pts();
+        let lower_bound = match max_seconds {
+            Some(s) => newest - (s as f64 * HNS_PER_SECOND as f64) as i64,
+            None => i64::MIN,
+        };
+
+        // Find the first key frame at or after the lower bound (walking back so
+        // we keep as much history as the user asked for).
+        let mut start_idx = 0usize;
+        for (i, p) in self.video.iter().enumerate() {
+            if p.generation == generation && p.keyframe && p.pts_hns >= lower_bound {
+                start_idx = i;
+                break;
+            }
+            if p.generation == generation && p.keyframe {
+                start_idx = i; // keep the newest key frame that is still older
+            }
+        }
+
+        let video: Vec<EncodedPacket> = self
+            .video
+            .iter()
+            .skip(start_idx)
+            .filter(|p| p.generation == generation)
+            .cloned()
+            .collect();
+
+        let audio_start = video.first().map(|p| p.pts_hns).unwrap_or(0);
+        let audio: Vec<EncodedPacket> = self
+            .audio
+            .iter()
+            .filter(|p| p.generation == generation && p.pts_hns + p.duration_hns >= audio_start)
+            .cloned()
+            .collect();
+
+        (video, audio)
+    }
+}
+
+pub fn ring_cap_mb(buffer_seconds: u32, bitrate_kbps: u32) -> usize {
+    // 1.6x head room over the nominal bitrate covers VBV overshoot on scene
+    // cuts. Clamped so a mis-typed config can never eat the machine's RAM.
+    let nominal = (buffer_seconds as u64 * bitrate_kbps as u64) / 8 / 1024;
+    ((nominal as f64 * 1.6) as usize).clamp(24, 1536)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FPS: i64 = 60;
+    const KBPS: u32 = 12_000;
+    const FRAME_HNS: i64 = HNS_PER_SECOND / FPS;
+    const AAC_HNS: i64 = 1024 * HNS_PER_SECOND / 48_000;
+
+    /// Feeds packets the way the engine does. Payloads share one allocation per
+    /// track, so filling minutes of video costs no real memory while the ring
+    /// still accounts for every byte.
+    struct Feed {
+        video: Arc<[u8]>,
+        audio: Arc<[u8]>,
+        frame: i64,
+        audio_frame: i64,
+        generation: u32,
+    }
+
+    impl Feed {
+        fn new() -> Self {
+            Self {
+                video: vec![0u8; KBPS as usize * 1000 / 8 / FPS as usize].into(),
+                audio: vec![0u8; 512].into(),
+                frame: 0,
+                audio_frame: 0,
+                generation: 1,
+            }
+        }
+
+        fn now_hns(&self) -> i64 {
+            self.frame * FRAME_HNS
+        }
+
+        /// One key frame per second, like the default GOP.
+        fn video_packet(&mut self) -> EncodedPacket {
+            let frame = self.frame;
+            self.frame += 1;
+            EncodedPacket {
+                track: TrackKind::Video,
+                data: Arc::clone(&self.video),
+                pts_hns: frame * FRAME_HNS,
+                duration_hns: FRAME_HNS,
+                keyframe: frame % FPS == 0,
+                generation: self.generation,
+            }
+        }
+
+        fn audio_packet(&mut self) -> EncodedPacket {
+            let frame = self.audio_frame;
+            self.audio_frame += 1;
+            EncodedPacket {
+                track: TrackKind::Audio,
+                data: Arc::clone(&self.audio),
+                pts_hns: frame * AAC_HNS,
+                duration_hns: AAC_HNS,
+                keyframe: true,
+                generation: self.generation,
+            }
+        }
+
+        fn seconds(&mut self, ring: &mut RollingRingBuffer, seconds: i64) {
+            for _ in 0..seconds * FPS {
+                let pkt = self.video_packet();
+                ring.push(pkt);
+                while self.audio_frame * AAC_HNS < self.now_hns() {
+                    let pkt = self.audio_packet();
+                    ring.push(pkt);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eviction_drops_whole_gops() {
+        let mut ring = RollingRingBuffer::new(5, ring_cap_mb(5, KBPS));
+        let mut feed = Feed::new();
+        for _ in 0..12 * FPS {
+            let pkt = feed.video_packet();
+            ring.push(pkt);
+            assert!(
+                ring.video.front().unwrap().keyframe,
+                "the ring must never start on a delta frame"
+            );
+        }
+        // GOP alignment costs at most one GOP of the window.
+        let span = ring.span_seconds();
+        assert!((4.0..=5.1).contains(&span), "held {span} s");
+    }
+
+    #[test]
+    fn byte_accounting_survives_eviction() {
+        let mut ring = RollingRingBuffer::new(5, ring_cap_mb(5, KBPS));
+        Feed::new().seconds(&mut ring, 20);
+        let held: usize = ring
+            .video
+            .iter()
+            .chain(ring.audio.iter())
+            .map(|p| p.heap_size())
+            .sum();
+        assert_eq!(ring.bytes(), held);
+    }
+
+    #[test]
+    fn a_snapshot_starts_on_a_key_frame() {
+        let mut ring = RollingRingBuffer::new(30, ring_cap_mb(30, KBPS));
+        Feed::new().seconds(&mut ring, 20);
+
+        let (video, audio) = ring.snapshot(None);
+        assert!(video[0].keyframe);
+        assert_eq!(video.len(), 20 * FPS as usize);
+        assert!(!audio.is_empty());
+
+        // A partial save cuts at a key frame inside the requested range, and
+        // brings only the audio that overlaps it.
+        let (video, audio) = ring.snapshot(Some(7.5));
+        assert!(video[0].keyframe);
+        let seconds = video.len() as f32 / FPS as f32;
+        assert!((6.5..=7.6).contains(&seconds), "saved {seconds} s");
+        assert!(audio[0].pts_hns + audio[0].duration_hns >= video[0].pts_hns);
+    }
+
+    #[test]
+    fn a_snapshot_keeps_only_the_newest_generation() {
+        let mut ring = RollingRingBuffer::new(30, ring_cap_mb(30, KBPS));
+        let mut feed = Feed::new();
+        feed.seconds(&mut ring, 5);
+        feed.generation = 2; // the graphics device was recreated
+        feed.seconds(&mut ring, 3);
+
+        let (video, audio) = ring.snapshot(None);
+        assert_eq!(video.len(), 3 * FPS as usize);
+        assert!(video.iter().chain(&audio).all(|p| p.generation == 2));
+        assert!(video[0].keyframe);
+    }
+}

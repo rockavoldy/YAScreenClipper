@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::recorder::{EncodedPacket, RecorderError, RollingRingBuffer, TrackKind, HNS_PER_SECOND};
+use super::recorder::{RecorderError, HNS_PER_SECOND};
+use super::ring::{EncodedPacket, RollingRingBuffer, TrackKind};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;

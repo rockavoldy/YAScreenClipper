@@ -4,6 +4,7 @@ pub mod audio;
 pub mod gif;
 pub mod library;
 pub mod recorder;
+pub mod ring;
 
 pub use library::{ClipMetadata, TrimResult};
 pub use recorder::{

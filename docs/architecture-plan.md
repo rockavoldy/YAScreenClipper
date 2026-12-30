@@ -24,8 +24,8 @@ Finish phase 4 before restoring the HUD or trimmer. Both would add more writers 
 
 ### 1.0 Move the ring buffer into its own module
 
-- [ ] Move `RollingRingBuffer`, `EncodedPacket`, `TrackKind` and `ring_cap_mb` from [recorder.rs](../src/media/recorder.rs#L315) to `src/media/ring.rs`, with no behaviour change.
-- [ ] Add tests for current behaviour: eviction by whole GOP, snapshots starting on a key frame, and only the newest generation being kept.
+- [x] Move `RollingRingBuffer`, `EncodedPacket`, `TrackKind` and `ring_cap_mb` from [recorder.rs](../src/media/recorder.rs#L315) to `src/media/ring.rs`, with no behaviour change.
+- [x] Add tests for current behaviour: eviction by whole GOP, snapshots starting on a key frame, and only the newest generation being kept.
 
 `recorder.rs` has no tests today, and 1.3 and 1.4 both change this code.
 

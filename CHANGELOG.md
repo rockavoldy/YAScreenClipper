@@ -183,6 +183,8 @@ code are retained so a later plan can restore them without a migration.
   for the accelerator formatter, autostart command line, CF_HDROP edge cases,
   save-gate reasons, telemetry formatting, thumbnail decoding and the hotkey
   registration ordering.
+- The ring buffer moved from `media/recorder.rs` to `media/ring.rs` and has tests
+  for the first time.
 
 ## [1.4.2] - 2026-08-11
 
