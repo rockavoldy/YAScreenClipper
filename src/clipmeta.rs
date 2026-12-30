@@ -48,28 +48,66 @@ fn clean_tags(tags: Vec<String>) -> Vec<String> {
 pub struct ClipMetaStore {
     path: PathBuf,
     entries: HashMap<String, ClipMetaEntry>,
+    /// Why the existing file could not be read, if it could not. The favourites
+    /// in it are then unknown, so nothing may overwrite it or delete clips
+    /// based on it.
+    unreadable: Option<String>,
 }
 
 impl ClipMetaStore {
     pub fn load() -> Self {
-        let path = store_path();
-        let entries = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<StoreFile>(&raw).ok())
-            .map(|f| f.entries)
-            .unwrap_or_default();
-        Self { path, entries }
+        Self::load_from(store_path())
+    }
+
+    pub fn load_from(path: PathBuf) -> Self {
+        let parsed = match std::fs::read(&path) {
+            Ok(raw) => serde_json::from_slice::<StoreFile>(&raw).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StoreFile::default()),
+            Err(e) => Err(e.to_string()),
+        };
+        let (entries, unreadable) = match parsed {
+            Ok(file) => (file.entries, None),
+            Err(e) => {
+                log::warn!("[yascreenclipper] {} is unreadable: {e}", path.display());
+                (HashMap::new(), Some(e))
+            }
+        };
+        Self {
+            path,
+            entries,
+            unreadable,
+        }
+    }
+
+    fn check_readable(&self) -> Result<(), String> {
+        match &self.unreadable {
+            Some(e) => Err(format!("{} could not be read: {e}", self.path.display())),
+            None => Ok(()),
+        }
+    }
+
+    /// Lowercase file names of all favourites, or an error if they are unknown.
+    ///
+    /// Names rather than full paths: generated names are unique to the second,
+    /// and a favourite must stay protected after its folder was moved.
+    pub fn favorite_file_names(&self) -> Result<std::collections::HashSet<String>, String> {
+        self.check_readable()?;
+        Ok(self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.favorite)
+            .filter_map(|(path, _)| std::path::Path::new(path).file_name())
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .collect())
     }
 
     fn save(&self) -> Result<(), String> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
+        self.check_readable()?;
         let json = serde_json::to_string_pretty(&StoreFile {
             entries: self.entries.clone(),
         })
         .map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, json).map_err(|e| e.to_string())
+        crate::atomic_file::write(&self.path, json.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn get(&self, path: &str) -> ClipMetaEntry {
@@ -205,7 +243,26 @@ mod tests {
         ClipMetaStore {
             path: dir.join("clip_meta.json"),
             entries: HashMap::new(),
+            unreadable: None,
         }
+    }
+
+    #[test]
+    fn a_damaged_sidecar_is_never_overwritten() {
+        let path = store("damaged").path;
+        std::fs::write(&path, b"{\"entries\": {\"/a.mp4\": {\"favo").unwrap();
+        let mut s = ClipMetaStore::load_from(path.clone());
+        assert!(s.favorite_file_names().is_err());
+        assert!(s.set_favorite("/b.mp4", true).is_err());
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.starts_with(b"{\"entries\""), "the original is untouched");
+    }
+
+    #[test]
+    fn a_missing_sidecar_means_no_favourites() {
+        let path = store("missing").path.with_file_name("not-there.json");
+        let s = ClipMetaStore::load_from(path);
+        assert!(s.favorite_file_names().unwrap().is_empty());
     }
 
     #[test]

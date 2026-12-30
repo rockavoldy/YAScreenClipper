@@ -36,6 +36,14 @@ pub struct Globals {
 
 impl Global for Globals {}
 
+/// What bootstrap hands over once the window is open.
+struct Startup {
+    tray: Option<Tray>,
+    tray_actions: Receiver<TrayAction>,
+    /// Title and body of everything the user should know went wrong.
+    problems: Vec<(&'static str, String)>,
+}
+
 pub fn run() {
     init_logging();
 
@@ -43,8 +51,11 @@ pub fn run() {
 
     // Reconcile autostart before the window opens: the *setting* is the source
     // of truth, so a corrupt settings.json can never leave an unwanted Run key,
-    // and a user who deleted the key by hand gets it back.
-    crate::platform::autostart::reconcile(state.settings_snapshot().launch_at_startup);
+    // and a user who deleted the key by hand gets it back. Skipped when the
+    // file could not be read: then the setting is not known, only defaulted.
+    if state.settings_are_known() {
+        crate::platform::autostart::reconcile(state.settings_snapshot().launch_at_startup);
+    }
 
     let state_for_ui = Arc::clone(&state);
     gpui_kit::application().run(move |cx| {
@@ -79,6 +90,17 @@ pub fn run() {
                     }
                 }
             }
+        };
+
+        let startup = Startup {
+            tray,
+            tray_actions,
+            problems: state
+                .settings_problem
+                .clone()
+                .map(|body| ("Settings not loaded", body))
+                .into_iter()
+                .collect(),
         };
 
         cx.set_global(Globals {
@@ -118,15 +140,7 @@ pub fn run() {
         });
         cx.spawn(async move |cx| match opening.await {
             Ok((window_handle, deck)) => cx.update(|cx| {
-                on_deck_opened(
-                    window_handle,
-                    deck,
-                    state_for_ui,
-                    hotkeys,
-                    tray,
-                    tray_actions,
-                    cx,
-                )
+                on_deck_opened(window_handle, deck, state_for_ui, hotkeys, startup, cx)
             }),
             Err(e) => log::error!("[yascreenclipper] could not open the deck: {e}"),
         })
@@ -141,10 +155,17 @@ fn on_deck_opened(
     deck: Entity<Deck>,
     state: Arc<AppState>,
     hotkeys: Arc<parking_lot::Mutex<Registered>>,
-    tray: Option<Tray>,
-    tray_actions: Receiver<TrayAction>,
+    startup: Startup,
     cx: &mut App,
 ) {
+    let Startup {
+        tray,
+        tray_actions,
+        problems,
+    } = startup;
+
+    report_problems(&deck, problems, cx);
+
     // `always_on_top` is applied once the HWND exists (next frame). The
     // render method captures the handle; this task waits for it.
     if state.settings_snapshot().always_on_top {
@@ -229,6 +250,21 @@ fn on_deck_opened(
     // Launch behaviour
     // ------------------------------------------------------------------
     launch_tasks(Arc::clone(&state), deck.downgrade(), cx);
+}
+
+/// Puts start-up problems on the status line. There is only one line, so
+/// several problems share it.
+fn report_problems(deck: &Entity<Deck>, problems: Vec<(&'static str, String)>, cx: &mut App) {
+    let title = match problems.as_slice() {
+        [] => return,
+        [(title, _)] => *title,
+        _ => "Problems at startup",
+    };
+    let bodies: Vec<String> = problems.into_iter().map(|(_, body)| body).collect();
+    deck.update(cx, |deck, cx| {
+        deck.status_warn(title, &bodies.join(" "));
+        cx.notify();
+    });
 }
 
 /// Arm the buffer at launch and prune old clips, both off the UI thread.

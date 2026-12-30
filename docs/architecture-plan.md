@@ -44,11 +44,11 @@ Renamed clips and old `ClipFlow_*` clips are then kept forever, which is the saf
 
 [load](../src/settings.rs#L291) returns defaults on any read or parse error, and [AppState::new](../src/state.rs#L55) immediately saves them over the original. [save](../src/settings.rs#L302) isn't atomic, so a crash while saving can cause exactly that parse error.
 
-- [ ] Add one atomic write helper (temp file, then rename) and use it for `settings.json` and `clip_meta.json`. `ProbeCache::save_to` already works this way.
-- [ ] If parsing fails, keep the original as `settings.json.bad` and tell the user.
-- [ ] Use defaults silently only when the file doesn't exist. For any other read error, don't write.
-- [ ] Give the remaining fields serde defaults, so one missing key doesn't reset everything.
-- [ ] At startup, save only if seeding the profiles changed something.
+- [x] Add one atomic write helper (temp file, then rename) and use it for `settings.json` and `clip_meta.json`. `ProbeCache::save_to` already works this way.
+- [x] If parsing fails, keep the original as `settings.json.bad` and tell the user.
+- [x] Use defaults silently only when the file doesn't exist. For any other read error, don't write.
+- [x] Give the remaining fields serde defaults, so one missing key doesn't reset everything.
+- [x] At startup, save only if seeding the profiles changed something.
 
 Field names, defaults and clamps must not change.
 

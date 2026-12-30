@@ -267,15 +267,8 @@ impl ProbeCache {
         let Ok(json) = serde_json::to_string(self) else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Atomic-ish write: a crash mid-write must never leave a truncated
-        // cache behind (the next launch would just fall back to re-probing).
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+        // Best effort: without a cache the next scan just probes again.
+        let _ = crate::atomic_file::write(path, json.as_bytes());
     }
 }
 

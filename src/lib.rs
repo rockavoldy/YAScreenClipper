@@ -43,6 +43,7 @@
 //    recursion budget.
 
 pub mod app;
+pub mod atomic_file;
 pub mod clipmeta;
 pub mod foreground;
 pub mod media;

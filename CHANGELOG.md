@@ -122,6 +122,12 @@ IPC layer are gone.
   VBR / CQ, a 1/2/5-second GOP, and a CQ target (70/80/90/95), persisted as
   `rateControl`, `gopSeconds` and `qualityLevel` with backward-compatible
   defaults.
+- **A damaged `settings.json` is no longer wiped.** The original is kept as
+  `settings.json.bad` and the status line says so. A file that exists but can't
+  be read is never written to, a missing key falls back to its own default
+  instead of resetting everything, and a normal launch no longer rewrites the
+  file. Settings and clip metadata are saved through a temporary file, so a crash
+  while saving can't damage them.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 

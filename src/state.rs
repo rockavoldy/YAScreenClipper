@@ -29,7 +29,9 @@ use crate::media::recorder::{
     enumerate_monitors, CaptureEngine, ClipWriteResult, Codec, EngineStats, MonitorInfo,
     RateControl,
 };
-use crate::settings::{CaptureProfile, ProfileMapEntry, Settings};
+use crate::settings::{
+    CaptureProfile, LoadedSettings, ProfileMapEntry, Settings, SettingsStore,
+};
 
 /// Shared application state.
 ///
@@ -39,7 +41,10 @@ use crate::settings::{CaptureProfile, ProfileMapEntry, Settings};
 /// all read it concurrently.
 pub struct AppState {
     pub engine: Arc<CaptureEngine>,
-    pub settings: RwLock<Settings>,
+    settings: RwLock<Settings>,
+    store: SettingsStore,
+    /// Why the saved settings are not in use, if they are not. For the user.
+    pub settings_problem: Option<String>,
     /// Favourites + custom tags, persisted to `clip_meta.json` in AppData.
     pub clip_meta: Mutex<ClipMetaStore>,
     /// Guards against two `Alt+C` flushes racing each other. `try_lock` is the
@@ -53,16 +58,37 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
-        let mut settings = Settings::load();
-        settings.seed_default_profiles();
-        let _ = settings.save(); // persist the stock profiles once
+        Self::open(Settings::config_path(), ClipMetaStore::load())
+    }
+
+    /// Loads the settings at `settings_path`. Writes only to add the stock
+    /// profiles, so a normal launch leaves the file alone.
+    pub fn open(settings_path: PathBuf, clip_meta: ClipMetaStore) -> Self {
+        let LoadedSettings {
+            store,
+            mut settings,
+            problem,
+        } = SettingsStore::load(settings_path);
+        if settings.seed_default_profiles() {
+            if let Err(e) = store.save(&settings) {
+                log::warn!("[yascreenclipper] could not save the stock profiles: {e}");
+            }
+        }
         Self {
             engine: Arc::new(CaptureEngine::new()),
             settings: RwLock::new(settings),
-            clip_meta: Mutex::new(ClipMetaStore::load()),
+            store,
+            settings_problem: problem,
+            clip_meta: Mutex::new(clip_meta),
             flush_lock: Arc::new(parking_lot::Mutex::new(())),
             restart_lock: parking_lot::Mutex::new(()),
         }
+    }
+
+    /// Whether the settings are what the user saved, rather than stand-ins for
+    /// a file that exists but could not be read.
+    pub fn settings_are_known(&self) -> bool {
+        !self.store.is_blocked()
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -88,7 +114,7 @@ impl AppState {
             let mut s = self.settings.write();
             s.buffer_seconds = buffer_seconds.clamp(5, 600);
             s.target_fps = target_fps.clamp(24, 240);
-            let _ = s.save();
+            let _ = self.store.save(&s);
             s.to_recorder_config()
         };
         std::fs::create_dir_all(&cfg.output_dir).map_err(|e| e.to_string())?;
@@ -390,7 +416,7 @@ impl AppState {
         // the patch instead of persisting a path the engine cannot use.
         effects.apply(&self.engine, apply_topmost)?;
 
-        s.save()?;
+        self.store.save(&s)?;
         Ok(s.clone())
     }
 
@@ -405,7 +431,7 @@ impl AppState {
         rebind(&previous, &accelerator)?;
         let mut s = self.settings.write();
         s.hotkey_save = accelerator.clone();
-        s.save()?;
+        self.store.save(&s)?;
         Ok(accelerator)
     }
 
@@ -418,7 +444,7 @@ impl AppState {
         rebind(&previous, &accelerator)?;
         let mut s = self.settings.write();
         s.hotkey_toggle = accelerator.clone();
-        s.save()?;
+        self.store.save(&s)?;
         Ok(accelerator)
     }
 
@@ -452,7 +478,7 @@ impl AppState {
         } else {
             s.profiles.push(profile);
         }
-        s.save()?;
+        self.store.save(&s)?;
         Ok(s.clone())
     }
 
@@ -464,7 +490,7 @@ impl AppState {
             return Err(format!("profile '{profile_id}' not found"));
         }
         s.profile_map.retain(|m| m.profile_id != profile_id);
-        s.save()?;
+        self.store.save(&s)?;
         Ok(s.clone())
     }
 
@@ -490,7 +516,7 @@ impl AppState {
             })
             .collect();
         s.profile_map = cleaned;
-        s.save()?;
+        self.store.save(&s)?;
         Ok(s.clone())
     }
 
@@ -505,7 +531,7 @@ impl AppState {
             .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
         s.apply_profile_values(&profile);
         self.engine.set_buffer_seconds(s.buffer_seconds);
-        s.save()?;
+        self.store.save(&s)?;
         Ok(s.clone())
     }
 
@@ -966,11 +992,32 @@ mod tests {
         Settings::default()
     }
 
-    /// `ClipMetaStore` is read-only for this test: the flush fails before any
-    /// metadata is written, so loading the real sidecar is harmless and keeps
-    /// the engine module untouched.
-    fn empty_clip_meta() -> ClipMetaStore {
-        ClipMetaStore::load()
+    /// A state whose files all live in a fresh temp folder, never in the user's
+    /// config. Returns the folder too; clips go to its `clips` subfolder.
+    fn temp_state(tag: &str) -> (AppState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "yascreenclipper-state-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+        let settings = Settings {
+            output_dir: dir.join("clips").to_string_lossy().to_string(),
+            ..defaults()
+        };
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        (open_in(&dir), dir)
+    }
+
+    fn open_in(dir: &Path) -> AppState {
+        AppState::open(
+            dir.join("settings.json"),
+            ClipMetaStore::load_from(dir.join("clip_meta.json")),
+        )
     }
 
     #[test]
@@ -1246,21 +1293,31 @@ mod tests {
 
     #[test]
     fn saving_without_an_armed_buffer_is_an_error_not_a_panic() {
-        // Built by hand rather than with `AppState::new`, which persists the
-        // seeded settings to the real `settings.json`. A test must never touch
-        // the user's config.
-        let state = AppState {
-            engine: Arc::new(CaptureEngine::new()),
-            settings: RwLock::new(defaults()),
-            clip_meta: Mutex::new(empty_clip_meta()),
-            flush_lock: Arc::new(parking_lot::Mutex::new(())),
-            restart_lock: parking_lot::Mutex::new(()),
-        };
+        let (state, _dir) = temp_state("unarmed");
         // `game_override` bypasses the privacy check, so this reaches the
         // engine itself: an idle engine has no ring and must fail cleanly.
         let err = state
             .save_instant_replay(None, SaveTrigger::Ui, Some("cs2.exe".into()))
             .expect_err("idle engine cannot flush");
         assert!(!err.is_empty());
+    }
+
+    // ------------------------------------------------------- start-up
+
+    #[test]
+    fn a_normal_launch_does_not_rewrite_the_settings() {
+        let (_, dir) = temp_state("launch");
+        // The first launch added the stock profiles.
+        let path = dir.join("settings.json");
+        let seeded = std::fs::read(&path).unwrap();
+        assert!(String::from_utf8_lossy(&seeded).contains("competitivo"));
+
+        // Any rewrite would normalise this extra whitespace away.
+        let mut marked = seeded.clone();
+        marked.extend_from_slice(b"\n\n\n");
+        std::fs::write(&path, &marked).unwrap();
+        let state = open_in(&dir);
+        assert_eq!(std::fs::read(&path).unwrap(), marked);
+        assert_eq!(state.settings_problem, None);
     }
 }

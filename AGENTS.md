@@ -40,7 +40,7 @@ cargo packager --release
 
 - **Never `use gpui_kit::*;` in a module containing `#[test]`** — gpui re-exports a `test` attribute macro that shadows the built-in and crashes rustc. Import names explicitly.
 - Tests needing a GPUI `Context` live in `src/ui/deck_tests.rs`, not inline in `deck.rs`; a `#[test]` there overflows the macro recursion budget (`#![recursion_limit = "512"]` exists for this).
-- `AppState::new()` loads and saves the real `%APPDATA%\YAScreenClipper\settings.json`. Tests must construct `AppState` by hand (see `state.rs` tests) and never touch user config.
+- `AppState::new()` uses the real `%APPDATA%\YAScreenClipper` files. Tests must use `AppState::open` with paths in a temp folder (see `temp_state` in `state.rs`) and never touch user config.
 - Global hotkeys are OS-exclusive per process. Tests drive a recorder trait instead of registering real hotkeys; keep it that way.
 - Settings JSON is camelCase and byte-compatible with the old Tauri build — keep field names, defaults, and clamps. Data files: `%APPDATA%\YAScreenClipper\{settings.json,gallery_state.json,clip_meta.json}`; clips default to `%USERPROFILE%\Videos\YAScreenClipper`.
 - Many features are **deferred but still persisted/inert**: REC HUD, video playback, trimmer/split/PNG/GIF UI, per-game profile editor, STATS tab, onboarding, signed auto-update. The settings fields and engine code exist; do not assume the UI is wired. `CHANGELOG.md` is the authoritative list.
