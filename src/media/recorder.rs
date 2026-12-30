@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
-use super::ring::{ring_cap_mb, EncodedPacket, RollingRingBuffer, TrackKind};
+use super::ring::{EncodedPacket, RollingRingBuffer, TrackKind};
 
 // ---------------------------------------------------------------------------
 // Public data model (mirrored 1:1 by `src/lib/types.ts` on the frontend)
@@ -362,7 +362,7 @@ impl SharedState {
             audio_drift_ms: RwLock::new(0.0),
             ring: Arc::new(Mutex::new(RollingRingBuffer::new(
                 cfg.buffer_seconds,
-                ring_cap_mb(cfg.buffer_seconds, cfg.bitrate_kbps),
+                cfg.bitrate_kbps,
             ))),
             qpc_origin: {
                 let mut now = 0i64;
@@ -529,7 +529,7 @@ impl CaptureEngine {
 
         {
             let mut ring = self.shared.ring.lock();
-            *ring = RollingRingBuffer::new(cfg.buffer_seconds, ring_cap_mb(cfg.buffer_seconds, cfg.bitrate_kbps));
+            *ring = RollingRingBuffer::new(cfg.buffer_seconds, cfg.bitrate_kbps);
         }
         *self.config.write() = cfg.clone();
         *self.shared.last_error.write() = None;
@@ -634,8 +634,12 @@ impl CaptureEngine {
 
     pub fn set_buffer_seconds(&self, seconds: u32) {
         let seconds = seconds.clamp(5, 600);
-        self.config.write().buffer_seconds = seconds;
-        self.shared.ring.lock().set_window(seconds);
+        let mut cfg = self.config.write();
+        cfg.buffer_seconds = seconds;
+        self.shared
+            .ring
+            .lock()
+            .set_window(seconds, cfg.bitrate_kbps);
     }
 
     /// Lets the running engine follow a folder change without a full restart.

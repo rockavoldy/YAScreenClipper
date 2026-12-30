@@ -133,6 +133,8 @@ IPC layer are gone.
   instead of resetting everything, and a normal launch no longer rewrites the
   file. Settings and clip metadata are saved through a temporary file, so a crash
   while saving can't damage them.
+- **A longer buffer takes effect while armed.** The memory limit stayed at the
+  size of the old buffer, so going from 60 s to 300 s held only about 95 s.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 

@@ -80,7 +80,7 @@ Tasks:
 | 30 s | 120 s | 47 s |
 | 60 s | 300 s | 97 s |
 
-- [ ] Recalculate the cap in `set_buffer_seconds` from the new length and the current bitrate.
+- [x] Recalculate the cap in `set_buffer_seconds` from the new length and the current bitrate.
 
 **Done when** a test for each row holds the full requested length.
 

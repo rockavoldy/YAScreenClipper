@@ -49,18 +49,21 @@ pub struct RollingRingBuffer {
 }
 
 impl RollingRingBuffer {
-    pub fn new(window_seconds: u32, hard_byte_cap_mb: usize) -> Self {
+    pub fn new(window_seconds: u32, bitrate_kbps: u32) -> Self {
         Self {
             video: VecDeque::with_capacity(window_seconds as usize * 120),
             audio: VecDeque::with_capacity(window_seconds as usize * 60),
             window_hns: window_seconds as i64 * HNS_PER_SECOND,
-            hard_byte_cap: hard_byte_cap_mb * 1024 * 1024,
+            hard_byte_cap: byte_cap(window_seconds, bitrate_kbps),
             bytes: 0,
         }
     }
 
-    pub fn set_window(&mut self, window_seconds: u32) {
+    /// Changes the length of a live ring. `bitrate_kbps` is what the running
+    /// encoder produces, which sizes the byte cap.
+    pub fn set_window(&mut self, window_seconds: u32, bitrate_kbps: u32) {
         self.window_hns = window_seconds as i64 * HNS_PER_SECOND;
+        self.hard_byte_cap = byte_cap(window_seconds, bitrate_kbps);
         self.prune();
     }
 
@@ -189,11 +192,12 @@ impl RollingRingBuffer {
     }
 }
 
-pub fn ring_cap_mb(buffer_seconds: u32, bitrate_kbps: u32) -> usize {
+fn byte_cap(window_seconds: u32, bitrate_kbps: u32) -> usize {
     // 1.6x head room over the nominal bitrate covers VBV overshoot on scene
     // cuts. Clamped so a mis-typed config can never eat the machine's RAM.
-    let nominal = (buffer_seconds as u64 * bitrate_kbps as u64) / 8 / 1024;
-    ((nominal as f64 * 1.6) as usize).clamp(24, 1536)
+    let nominal_mb = (window_seconds as u64 * bitrate_kbps as u64) / 8 / 1024;
+    let cap_mb = ((nominal_mb as f64 * 1.6) as usize).clamp(24, 1536);
+    cap_mb * 1024 * 1024
 }
 
 #[cfg(test)]
@@ -272,7 +276,7 @@ mod tests {
 
     #[test]
     fn eviction_drops_whole_gops() {
-        let mut ring = RollingRingBuffer::new(5, ring_cap_mb(5, KBPS));
+        let mut ring = RollingRingBuffer::new(5, KBPS);
         let mut feed = Feed::new();
         for _ in 0..12 * FPS {
             let pkt = feed.video_packet();
@@ -289,7 +293,7 @@ mod tests {
 
     #[test]
     fn byte_accounting_survives_eviction() {
-        let mut ring = RollingRingBuffer::new(5, ring_cap_mb(5, KBPS));
+        let mut ring = RollingRingBuffer::new(5, KBPS);
         Feed::new().seconds(&mut ring, 20);
         let held: usize = ring
             .video
@@ -302,7 +306,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_starts_on_a_key_frame() {
-        let mut ring = RollingRingBuffer::new(30, ring_cap_mb(30, KBPS));
+        let mut ring = RollingRingBuffer::new(30, KBPS);
         Feed::new().seconds(&mut ring, 20);
 
         let (video, audio) = ring.snapshot(None);
@@ -321,7 +325,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_keeps_only_the_newest_generation() {
-        let mut ring = RollingRingBuffer::new(30, ring_cap_mb(30, KBPS));
+        let mut ring = RollingRingBuffer::new(30, KBPS);
         let mut feed = Feed::new();
         feed.seconds(&mut ring, 5);
         feed.generation = 2; // the graphics device was recreated
@@ -331,5 +335,25 @@ mod tests {
         assert_eq!(video.len(), 3 * FPS as usize);
         assert!(video.iter().chain(&audio).all(|p| p.generation == 2));
         assert!(video[0].keyframe);
+    }
+
+    #[test]
+    fn a_longer_window_is_held_in_full_without_a_restart() {
+        // (armed at, changed to). With the byte cap left at its old value these
+        // held little more than a third of the new length.
+        for (armed, changed) in [(15u32, 60u32), (30, 120), (60, 300)] {
+            let mut ring = RollingRingBuffer::new(armed, KBPS);
+            let mut feed = Feed::new();
+            feed.seconds(&mut ring, armed as i64);
+            ring.set_window(changed, KBPS);
+            feed.seconds(&mut ring, changed as i64 + 30);
+
+            let span = ring.span_seconds();
+            // At most one GOP short, because eviction is GOP aligned.
+            assert!(
+                span >= changed as f32 - 1.0,
+                "{armed} s -> {changed} s held only {span} s"
+            );
+        }
     }
 }
