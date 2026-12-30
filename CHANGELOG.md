@@ -261,6 +261,8 @@ code are retained so a later plan can restore them without a migration.
 - What the app does moved from the window (`ui/deck.rs`) to `controller.rs`, which
   has no UI types, so overlapping operations are tested without a window.
 - CI fails on clippy warnings. The existing ones are fixed.
+- A release is one choice: major, minor or patch. The workflow bumps `Cargo.toml`
+  itself, and only commits and tags once the build succeeded.
 
 ## [1.4.2] - 2026-08-11
 

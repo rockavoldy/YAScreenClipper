@@ -1,10 +1,13 @@
 name: Release
 
-# Builds the Windows installers and publishes them.
+# Bumps the version, builds the Windows installers and publishes them.
 #
-# Triggered by pushing a version tag (`v1.2.3`), or run manually from the
-# Actions tab. The old build used `tauri-action`; that is gone with the Tauri
-# shell, so this uses `cargo-packager` directly:
+# Run it from the Actions tab and pick what to bump. The workflow raises the
+# version in `Cargo.toml` and `Cargo.lock`, tests and builds that, and only then
+# pushes the version commit to `main` along with its `v1.2.3` tag. A failed build
+# therefore changes nothing, and can simply be run again.
+#
+# The installers come from
 #
 #   cargo packager --release
 #
@@ -22,20 +25,21 @@ name: Release
 # auto-install is deferred; see CHANGELOG.md.)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to build (e.g. 1.4.3). Must match Cargo.toml."
-        required: false
-        type: string
-      publish:
-        description: "Also create/update a GitHub Release with these artifacts."
-        required: false
-        default: false
-        type: boolean
+      bump:
+        description: "Which part of the version to raise"
+        required: true
+        default: patch
+        type: choice
+        options:
+          - major
+          - minor
+          - patch
+
+# Two releases at once would both claim the same version.
+concurrency:
+  group: release
 
 permissions:
   contents: write
@@ -90,50 +94,49 @@ jobs:
           Write-Host "fxc.exe: $fxc"
           "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      # A tag is a promise about the version. If the manifest says 1.4.2 and the
-      # tag says v1.4.3, the installer would be named for one version and
-      # advertise the other, and the in-app updater would compare against the
-      # wrong number. Fail loudly instead.
-      - name: Resolve and verify the version
+      - name: Bump the version
         id: version
-        shell: pwsh
+        shell: bash
         env:
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_VERSION: ${{ inputs.version }}
+          BUMP: ${{ inputs.bump }}
         run: |
-          # `cargo metadata` reads the version the build will actually use, so
-          # this cannot be confused by any other `version = "..."` line in the
-          # manifest. `--no-deps` keeps it offline and instant.
-          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
-          $manifestVersion = $meta.packages[0].version
-          if (-not $manifestVersion) {
-            throw "could not read the version from Cargo.toml"
-          }
-          Write-Host "manifest version: $manifestVersion"
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases are made from main, not from $GITHUB_REF_NAME."
+            exit 1
+          fi
 
-          if ($env:GITHUB_EVENT_NAME -eq 'push') {
-            $expected = "v$manifestVersion"
-            if ($env:REF_NAME -ne $expected) {
-              throw "tag '$($env:REF_NAME)' does not match the manifest version '$manifestVersion' (expected '$expected'). Bump Cargo.toml before tagging."
-            }
-            $version = $manifestVersion
-          }
-          else {
-            # Manual dispatch: the input is optional and must agree with the
-            # manifest, because that is the version that actually gets built.
-            if ($env:INPUT_VERSION -and $env:INPUT_VERSION -ne $manifestVersion) {
-              throw "input version '$($env:INPUT_VERSION)' does not match the manifest version '$manifestVersion'"
-            }
-            $version = $manifestVersion
-          }
+          # The first `version` in the manifest is the package's own; the ones
+          # further down belong to dependencies.
+          current=$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)
+          if ! [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Cannot bump '$current': expected a version like 1.2.3 in Cargo.toml."
+            exit 1
+          fi
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          case "$BUMP" in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="$major.$((minor + 1)).0" ;;
+            patch) version="$major.$minor.$((patch + 1))" ;;
+            *) echo "::error::Unknown bump '$BUMP'."; exit 1 ;;
+          esac
+          released=$(git ls-remote --tags origin "refs/tags/v$version")
+          if [ -n "$released" ]; then
+            echo "::error::v$version was already released."
+            exit 1
+          fi
 
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          sed -i.bak "1,/^version = /s/^version = \"[^\"]*\"/version = \"$version\"/" Cargo.toml
+          rm Cargo.toml.bak
+          # Brings our own entry in Cargo.lock along and leaves the rest alone.
+          cargo update --workspace
 
-      # Gate the release with the same checks CI runs, so a tag cannot publish
-      # a build that fails its own test suite.
+          echo "Releasing $version (was $current)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      # A build that fails its own test suite must not be published.
       - name: Unit tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -193,9 +196,27 @@ jobs:
           path: artifacts/
           if-no-files-found: error
 
-      # Published on a tag push, or on a manual run that asked for it.
+      # The build worked, so the version is final. Pushes made with the
+      # workflow's own token do not start other workflows.
+      - name: Commit and tag the version
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "release: $TAG" -- Cargo.toml Cargo.lock
+          git tag "$TAG"
+          if ! git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"; then
+            # main moved during the build. The tag stays on what was built, and
+            # main gets the same version bump on top.
+            git fetch origin main
+            git checkout --detach FETCH_HEAD
+            git cherry-pick "$TAG"
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
+          fi
+
       - name: Publish GitHub Release
-        if: ${{ github.event_name == 'push' || inputs.publish == true }}
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
@@ -209,5 +230,4 @@ jobs:
             * **Portable** (`_Portable.exe`) — no installation, run it from anywhere.
 
             See the changelog for what is in this release.
-          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
           draft: false
