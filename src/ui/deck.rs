@@ -35,6 +35,7 @@ use gpui_kit::AppContext as _;
 use gpui_kit::*;
 
 use crate::media::recorder::EngineStats;
+use crate::platform::hotkeys::HotkeyAction;
 use crate::power::PowerState;
 use crate::state::{AppState, SaveTrigger, SettingsPatch};
 use crate::ui::capture_card as capture;
@@ -59,12 +60,6 @@ pub enum Intent {
     OpenClipsFolder,
     Quit,
     Hotkey(HotkeyAction),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HotkeyAction {
-    Save,
-    Toggle,
 }
 
 /// Which full-window view is showing. Settings replaces the deck rather than
@@ -521,7 +516,7 @@ impl Deck {
             } else {
                 HotkeyAction::Toggle
             };
-            hotkeys.lock().rebind(action, new)
+            hotkeys.lock().rebind(action, new).map(|_| ())
         };
 
         let hwnd = self.hwnd;

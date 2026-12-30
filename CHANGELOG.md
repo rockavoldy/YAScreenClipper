@@ -142,6 +142,10 @@ IPC layer are gone.
   are still recorded.
 - **A longer buffer takes effect while armed.** The memory limit stayed at the
   size of the old buffer, so going from 60 s to 300 s held only about 95 s.
+- **Hotkeys recover from a conflict at startup.** Each one is registered on its
+  own, so losing one combo no longer disables both. The status line names the
+  combo that failed, and choosing a new one (or the same one again) registers it
+  without a restart. Rebinding used to report success and do nothing.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 
@@ -179,10 +183,9 @@ code are retained so a later plan can restore them without a migration.
 ### Fixed along the way
 
 - **A hotkey conflict can no longer stop the app from opening.** If the OS
-  refuses the accelerator (another app already owns `Alt+C`), the app used to
-  retry the very same combo and panic when that failed too. It now keeps the
-  bindings unregistered and stays open: the deck buttons and the tray menu
-  still work and the user can rebind.
+  refused the accelerator (another app already owns `Alt+C`), the app used to
+  retry the very same combo and panic when that failed too. It now stays open:
+  the deck buttons and the tray menu still work and the user can rebind.
 - **The global-hotkey tests no longer touch the OS.** Registering a global
   hotkey is exclusive per process, so the tests that exercised the real
   manager could collide with each other. The registration logic now sits behind

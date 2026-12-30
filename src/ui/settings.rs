@@ -28,7 +28,8 @@ use gpui_kit::{
 use crate::media::recorder::RateControl;
 use crate::power::PowerState;
 use crate::state::SettingsPatch;
-use crate::ui::deck::{Deck, HotkeyAction};
+use crate::platform::hotkeys::HotkeyAction;
+use crate::ui::deck::Deck;
 use crate::ui::format;
 use crate::ui::theme::Palette;
 
@@ -407,14 +408,14 @@ impl Deck {
                     .gap_2()
                     .child(self.hotkey_row(
                         palette,
-                        "Save replay",
+                        HotkeyAction::Save.label(),
                         &settings.hotkey_save,
                         HotkeyAction::Save,
                         cx,
                     ))
                     .child(self.hotkey_row(
                         palette,
-                        "Arm / disarm",
+                        HotkeyAction::Toggle.label(),
                         &settings.hotkey_toggle,
                         HotkeyAction::Toggle,
                         cx,

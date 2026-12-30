@@ -88,10 +88,10 @@ Tasks:
 
 If another app owns either combo, [install](../src/platform/hotkeys.rs#L398) fails for both and the app continues with no hotkey manager. [rebind](../src/platform/hotkeys.rs#L445) then skips the OS call and reports success, so the new combo does nothing until restart.
 
-- [ ] Keep the manager alive when a registration fails, and register each action independently.
-- [ ] Track whether each action is really registered. Rebinding must register the new combo even if the old one never was, and choosing the same combo again must retry.
-- [ ] Return an error from `rebind` if there is no manager and the new binding is a keyboard combo.
-- [ ] At startup, name the combo that failed in the status line.
+- [x] Keep the manager alive when a registration fails, and register each action independently.
+- [x] Track whether each action is really registered. Rebinding must register the new combo even if the old one never was, and choosing the same combo again must retry.
+- [x] Return an error from `rebind` if there is no manager and the new binding is a keyboard combo.
+- [x] At startup, name the combo that failed in the status line.
 
 Several existing tests expect `rebind` to succeed without a manager. Switch them to the recorder used by the `swap_binding` tests.
 

@@ -21,7 +21,8 @@ use gpui_kit::{Context, KeyDownEvent, Window};
 
 use crate::platform::gamepad::GamepadButton;
 use crate::state::SettingsPatch;
-use crate::ui::deck::{Deck, HotkeyAction};
+use crate::platform::hotkeys::HotkeyAction;
+use crate::ui::deck::Deck;
 
 impl Deck {
     /// Arms the recorder for `action` and moves keyboard focus to the deck root

@@ -68,38 +68,20 @@ pub fn run() {
         // thread; GPUI's `GetMessageW(NULL)` pump services them.
         let (tray, tray_actions) = tray::install();
         let settings = state.settings_snapshot();
-        let hotkeys = match Registered::install(&settings.hotkey_save, &settings.hotkey_toggle) {
-            Ok(registered) => Arc::new(parking_lot::Mutex::new(registered)),
-            Err(e) => {
-                // A hotkey conflict must not stop the app: the deck buttons and
-                // the tray menu still work, and the user can rebind. The
-                // fallback bindings are *not* registered with the OS - if the
-                // stored combos were refused, retrying the same default combos
-                // would be refused too, and the app must still open.
-                log::warn!("[yascreenclipper] global hotkeys unavailable: {e}");
-                match Registered::unbound(&settings.hotkey_save, &settings.hotkey_toggle) {
-                    Ok(registered) => Arc::new(parking_lot::Mutex::new(registered)),
-                    Err(e) => {
-                        log::error!("[yascreenclipper] no usable hotkey bindings: {e}");
-                        // Even this cannot fail: `unbound` only parses, and the
-                        // defaults are known-good.
-                        Arc::new(parking_lot::Mutex::new(
-                            Registered::unbound("Alt+C", "Alt+Shift+C")
-                                .unwrap_or_else(|_| unreachable!("the defaults always parse")),
-                        ))
-                    }
-                }
-            }
-        };
+        // A hotkey conflict must not stop the app: the other hotkey, the deck
+        // buttons and the tray menu still work, and the user can rebind.
+        let (hotkeys, hotkey_problem) =
+            Registered::install(&settings.hotkey_save, &settings.hotkey_toggle);
+        let hotkeys = Arc::new(parking_lot::Mutex::new(hotkeys));
 
+        let settings_problem = state.settings_problem.clone();
         let startup = Startup {
             tray,
             tray_actions,
-            problems: state
-                .settings_problem
-                .clone()
+            problems: settings_problem
                 .map(|body| ("Settings not loaded", body))
                 .into_iter()
+                .chain(hotkey_problem.map(|body| ("Hotkey unavailable", body)))
                 .collect(),
         };
 
