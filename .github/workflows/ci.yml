@@ -84,7 +84,7 @@ jobs:
         run: cargo test
 
       - name: Clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
       # The release profile is what ships (`opt-level = "s"`, `lto`,
       # `panic = "abort"`), and the Windows release build compiles gpui's HLSL

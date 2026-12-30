@@ -3,29 +3,29 @@
 //! # Architecture
 //!
 //! ```text
-//! main.rs  ──> app::run()            bootstrap: globals, tray, window, loops
-//!                │
-//!                ├── ui::deck        the single window (deck)
-//!                │     ├── capture_card   ARM/SAVE + telemetry
-//!                │     └── settings       one row per SettingsPatch field
-//!                │
-//!                ├── runtime::stats       4 Hz telemetry snapshot
-//!                ├── runtime::foreground  2 s privacy gate + autosave
-//!                ├── runtime::events      tray + hotkey + power drain
-//!                │
-//!                ├── state::AppState      engine + settings + clip metadata
-//!                └── platform::*          win32 / tray / hotkeys / toast / autostart
+//! main.rs ──> app::run()          bootstrap: tray, hotkeys, window, loops
+//!
+//!   ui::deck ───────┐             what it looks like: shows a Snapshot
+//!   runtime::tray ──┤ Intent      tray, hotkey and second-launch drains
+//!   runtime::* ─────┤ news        stats, foreground, ECO and gamepad loops
+//!                   v
+//!   controller ───────────────>   what the app does: one operation at a time
+//!                   │ Effect
+//!                   v
+//!   runtime::driver ──────────>   background jobs, window calls, toasts
+//!
+//!   state::AppState               engine + settings + clip metadata
+//!   policy::*                     pure rules: games, privacy, ECO
+//!   platform::*                   win32 / tray / hotkeys / toast / autostart
 //! ```
 //!
-//! The engine (`media::*`), `settings`, `clipmeta`, `foreground` and `power`
-//! are unchanged from the Tauri build. Everything Tauri-specific lives in
-//! `state`, `ui`, `runtime` and `platform`.
+//! `controller`, `state`, `policy` and `platform` never refer to `ui`.
 //!
 //! # Threading
 //!
 //! The engine is synchronous and blocking by design. It is never called from
 //! the render path: `runtime` spawns everything through `cx.background_spawn`
-//! and pushes results back into the views. The two hot spots are the 4 Hz stats
+//! and hands the results to the controller. The two hot spots are the 4 Hz stats
 //! poll and the 2 s foreground poll.
 
 // gpui's element builders nest deeply enough that a plain `#[test]` in a view
@@ -43,8 +43,12 @@
 //    recursion budget.
 
 pub mod app;
+pub mod atomic_file;
 pub mod clipmeta;
+pub mod controller;
 pub mod foreground;
+pub mod format;
+pub mod logging;
 pub mod media;
 pub mod platform;
 pub mod policy;

@@ -37,8 +37,8 @@ impl PrivacyGateHysteresis {
     /// Feed one foreground poll.
     ///
     /// * `privacy_enabled` — the Privacy mode setting.
-    /// * `desired_gate` — what the current foreground implies: `true` pauses
-    ///   (desktop / YAScreenClipper focused), `false` records (game focused).
+    /// * `desired_gate` — what the current foreground implies, see
+    ///   [`super::game::AppKind::pauses_privacy_mode`].
     /// * `now_ms` — monotonic clock in milliseconds.
     ///
     /// Returns the gate value to apply to the engine, or `None` when nothing
@@ -78,23 +78,18 @@ impl PrivacyGateHysteresis {
         self.applied = Some(gate);
     }
 
+    /// Reports the gate the engine actually holds. Arming, restarting and the
+    /// privacy switch set it directly; without this, a gate closed there would
+    /// never open again if the last value applied *here* was already "open".
+    pub fn sync(&mut self, engine_gated: bool) {
+        if engine_gated || self.applied.is_some() {
+            self.applied = Some(engine_gated);
+        }
+    }
+
     /// Whether the engine currently holds the paused gate (for badges).
     pub fn is_gated(&self) -> bool {
         self.applied == Some(true)
-    }
-}
-
-/// Mirrors the Rust `privacy_should_gate()`: pause only when the foreground is
-/// *positively* YAScreenClipper itself or the desktop (`explorer.exe`). A failed query
-/// (`None`/empty) means "keep recording" — breaking `Alt+C` for an undetected
-/// game is worse than a rare ambiguous frame.
-pub fn should_gate_for_foreground(exe: Option<&str>) -> bool {
-    match exe {
-        Some(exe) if !exe.is_empty() => {
-            let lower = exe.to_ascii_lowercase();
-            lower.starts_with("yascreenclipper") || lower.starts_with("explorer")
-        }
-        _ => false,
     }
 }
 
@@ -173,23 +168,34 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_closed_by_arming_opens_again() {
+        let mut h = PrivacyGateHysteresis::new(5_000);
+        // A game has had focus for a while: "open" was applied.
+        h.tick(true, false, 0);
+        assert_eq!(h.tick(true, false, 5_000), Some(false));
+        h.commit(false);
+
+        // The user tabs to the deck, re-arms (which closes the gate) and is
+        // back in the game before the next poll.
+        h.sync(true);
+        assert_eq!(h.tick(true, false, 6_000), Some(false));
+    }
+
+    #[test]
+    fn syncing_an_open_gate_is_not_a_change() {
+        let mut h = PrivacyGateHysteresis::new(5_000);
+        for t in 0..10 {
+            h.sync(false);
+            assert_eq!(h.tick(false, true, t * 2_000), None);
+        }
+    }
+
+    #[test]
     fn a_failed_apply_is_retried_on_the_next_tick() {
         let mut h = PrivacyGateHysteresis::new(1_000);
         assert_eq!(h.tick(true, true, 0), None);
         // tick() returns true, caller's invoke fails, commit() not called.
         assert_eq!(h.tick(true, true, 1_000), Some(true));
         assert_eq!(h.tick(true, true, 1_100), Some(true));
-    }
-
-    #[test]
-    fn gate_mirrors_the_rust_positive_detection_rule() {
-        assert!(should_gate_for_foreground(Some("explorer.exe")));
-        assert!(should_gate_for_foreground(Some("yascreenclipper.exe")));
-        assert!(should_gate_for_foreground(Some("EXPLORER.EXE")));
-        // Games, unknown processes, an empty string and a failed query all
-        // keep recording.
-        assert!(!should_gate_for_foreground(Some("cs2.exe")));
-        assert!(!should_gate_for_foreground(Some("")));
-        assert!(!should_gate_for_foreground(None));
     }
 }

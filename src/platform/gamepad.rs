@@ -12,8 +12,13 @@
 //! It lives on a small dedicated thread and pushes presses onto a channel; the
 //! GPUI runtime drains that channel, exactly like `global-hotkey` events. This
 //! keeps the blocking/polling code off the render path and out of the executor.
+//! Polling costs power, so [`Listener`] only runs while something needs it.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// A numbered controller button. The numbering is fixed by [`from_gilrs`] so a
 /// binding written today still identifies the same physical button after a
@@ -131,46 +136,64 @@ impl fmt::Display for GamepadButton {
     }
 }
 
-/// Starts the backend thread and returns the receiving end of its button
-/// stream. The thread owns `Gilrs` for the lifetime of the process; when the
-/// receiver is dropped (app exit) the next send fails and the thread returns.
-pub fn listen() -> std::sync::mpsc::Receiver<GamepadButton> {
-    use std::time::Duration;
+/// A running backend. Dropping it stops the thread, and `gilrs` with it.
+pub struct Listener {
+    presses: Receiver<GamepadButton>,
+    stop: Arc<AtomicBool>,
+}
 
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("yascreenclipper-gamepad".to_string())
-        .spawn(move || {
-            let mut gilrs = match gilrs::Gilrs::new() {
-                Ok(gilrs) => gilrs,
-                Err(e) => {
-                    log::warn!("[yascreenclipper] gamepad hotkeys unavailable: {e}");
-                    return;
-                }
-            };
-
-            loop {
-                // `next_event` never blocks, so the thread pumps at a fixed
-                // cadence. 8 ms is well below one frame and costs nothing.
-                while let Some(event) = gilrs.next_event() {
-                    let gilrs::EventType::ButtonPressed(button, _) = event.event else {
-                        continue;
-                    };
-                    let Some(button) = GamepadButton::from_gilrs(button) else {
-                        continue;
-                    };
-                    if tx.send(button).is_err() {
-                        return;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(8));
-            }
-        });
-
-    if let Err(e) = spawned {
-        log::warn!("[yascreenclipper] could not start the gamepad listener: {e}");
+impl Listener {
+    pub fn start() -> Self {
+        let (tx, presses) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
+            .name("yascreenclipper-gamepad".to_string())
+            .spawn(move || listen(tx, &stopped));
+        if let Err(e) = spawned {
+            log::warn!("[yascreenclipper] could not start the gamepad listener: {e}");
+        }
+        Self { presses, stop }
     }
-    rx
+
+    /// The next press, or why there is none. `Disconnected` means the backend is
+    /// gone for good.
+    pub fn try_recv(&self) -> Result<GamepadButton, TryRecvError> {
+        self.presses.try_recv()
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn listen(presses: Sender<GamepadButton>, stop: &AtomicBool) {
+    let mut gilrs = match gilrs::Gilrs::new() {
+        Ok(gilrs) => gilrs,
+        Err(e) => {
+            log::warn!("[yascreenclipper] gamepad hotkeys unavailable: {e}");
+            return;
+        }
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        // `next_event` never blocks, so the thread pumps at a fixed cadence.
+        // 8 ms is well below one frame.
+        while let Some(event) = gilrs.next_event() {
+            let gilrs::EventType::ButtonPressed(button, _) = event.event else {
+                continue;
+            };
+            let Some(button) = GamepadButton::from_gilrs(button) else {
+                continue;
+            };
+            if presses.send(button).is_err() {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
 }
 
 #[cfg(test)]

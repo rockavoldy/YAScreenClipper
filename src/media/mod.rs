@@ -4,8 +4,9 @@ pub mod audio;
 pub mod gif;
 pub mod library;
 pub mod recorder;
+pub mod ring;
 
-pub use library::{ClipMetadata, TrimResult};
+pub use library::TrimResult;
 pub use recorder::{
     CaptureEngine, ClipWriteResult, Codec, EncoderInfo, EncoderVendor, EngineState, EngineStats,
     MonitorInfo, RecorderConfig, RecorderError,

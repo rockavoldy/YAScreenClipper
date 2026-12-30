@@ -14,8 +14,9 @@ use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::{Context, IntoElement, ParentElement, Styled, div, px};
 
+use crate::controller::Intent;
 use crate::media::recorder::{Codec, EngineState, EngineStats};
-use crate::ui::deck::{Deck, Intent};
+use crate::ui::deck::Deck;
 use crate::ui::theme::Palette;
 
 /// Why SAVE is disabled. `None` in the `Result` means it is enabled.
@@ -58,18 +59,17 @@ pub fn save_block(stats: &EngineStats, busy: bool) -> Option<SaveBlock> {
     None
 }
 
-/// Buffering and flushing are both "armed": a flush still holds the ring.
 pub fn is_armed(state: EngineState) -> bool {
-    matches!(state, EngineState::Buffering | EngineState::Flushing)
+    state == EngineState::Buffering
 }
 
 /// Short label for the armed pill in the titlebar.
-pub fn state_label(state: EngineState) -> &'static str {
-    match state {
+pub fn state_label(stats: &EngineStats) -> &'static str {
+    match stats.state {
         EngineState::Idle => "IDLE",
         EngineState::Starting => "STARTING",
+        EngineState::Buffering if stats.flushing => "SAVING",
         EngineState::Buffering => "ARMED",
-        EngineState::Flushing => "SAVING",
         EngineState::Recovering => "RECOVERING",
         EngineState::Error => "ERROR",
     }
@@ -86,7 +86,7 @@ pub struct Row {
 /// Builds the telemetry list the deck shows under the capture buttons.
 ///
 /// The field set comes from `IDLE_STATS` / `PipelinePanel` in `App.tsx`; the
-/// values are formatted through [`crate::ui::format`] so they match the old
+/// values are formatted through [`crate::format`] so they match the old
 /// deck's strings.
 pub fn telemetry(stats: &EngineStats) -> Vec<Row> {
     let mut rows = Vec::with_capacity(9);
@@ -120,7 +120,7 @@ pub fn telemetry(stats: &EngineStats) -> Vec<Row> {
         value: if stats.bitrate_kbps == 0 {
             "—".to_string()
         } else {
-            crate::ui::format::bitrate_mbps(stats.bitrate_kbps)
+            crate::format::bitrate_mbps(stats.bitrate_kbps)
         },
         warn: false,
     });
@@ -129,7 +129,7 @@ pub fn telemetry(stats: &EngineStats) -> Vec<Row> {
         label: "RING",
         value: format!(
             "{} / {}s",
-            crate::ui::format::duration(stats.buffered_seconds),
+            crate::format::duration(stats.buffered_seconds),
             stats.buffer_seconds
         ),
         warn: false,
@@ -137,7 +137,7 @@ pub fn telemetry(stats: &EngineStats) -> Vec<Row> {
 
     rows.push(Row {
         label: "MEMORY",
-        value: crate::ui::format::bytes(stats.process_rss_bytes),
+        value: crate::format::bytes(stats.process_rss_bytes),
         warn: false,
     });
 
@@ -206,8 +206,8 @@ impl Deck {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let armed = is_armed(self.stats.state);
-        let block = save_block(&self.stats, self.busy);
+        let armed = is_armed(self.snapshot.stats.state);
+        let block = save_block(&self.snapshot.stats, self.snapshot.busy);
 
         // A real `disabled` button cannot show a tooltip in GPUI (the element
         // never receives hover), so the reason is rendered as a visible line
@@ -251,11 +251,11 @@ impl Deck {
             .on_click(cx.listener(|deck, _ev, _window, cx| {
                 deck.handle_intent(Intent::SaveLast30, cx);
             }));
-        if !can_save_last_30(&self.stats) || block.is_some() {
+        if !can_save_last_30(&self.snapshot.stats) || block.is_some() {
             last30 = last30.disabled(true);
         }
 
-        let rows = telemetry(&self.stats);
+        let rows = telemetry(&self.snapshot.stats);
 
         div()
             .flex()
@@ -287,7 +287,7 @@ impl Deck {
                             .gap_3()
                             // Privacy badge: the deck is deliberately not
                             // recording desktop content right now.
-                            .children(self.stats.privacy_active.then(|| {
+                            .children(self.snapshot.stats.privacy_active.then(|| {
                                 div()
                                     .font_family(crate::ui::theme::MONO)
                                     .text_xs()
@@ -301,8 +301,8 @@ impl Deck {
                                     .text_color(palette.muted)
                                     .child(format!(
                                         "{} · {}",
-                                        vendor_label(&self.stats),
-                                        self.stats.encoder.codec
+                                        vendor_label(&self.snapshot.stats),
+                                        self.snapshot.stats.encoder.codec
                                     )),
                             ),
                     ),
@@ -375,6 +375,7 @@ mod tests {
     fn idle() -> EngineStats {
         EngineStats {
             state: EngineState::Idle,
+            flushing: false,
             encoder: EncoderInfo::default(),
             width: 0,
             height: 0,
@@ -420,7 +421,7 @@ mod tests {
     #[test]
     fn flushing_still_counts_as_armed() {
         let mut s = armed();
-        s.state = EngineState::Flushing;
+        s.flushing = true;
         assert!(is_armed(s.state));
         assert_eq!(save_block(&s, false), None);
     }
@@ -555,18 +556,22 @@ mod tests {
 
     #[test]
     fn state_labels_are_uppercase_and_short() {
-        assert_eq!(state_label(EngineState::Buffering), "ARMED");
-        assert_eq!(state_label(EngineState::Flushing), "SAVING");
-        assert_eq!(state_label(EngineState::Idle), "IDLE");
+        let mut s = armed();
+        assert_eq!(state_label(&s), "ARMED");
+        s.flushing = true;
+        assert_eq!(state_label(&s), "SAVING");
+        // The engine stopped while a save was still writing.
+        s.state = EngineState::Idle;
+        assert_eq!(state_label(&s), "IDLE");
         for state in [
             EngineState::Idle,
             EngineState::Starting,
             EngineState::Buffering,
-            EngineState::Flushing,
             EngineState::Recovering,
             EngineState::Error,
         ] {
-            let label = state_label(state);
+            s.state = state;
+            let label = state_label(&s);
             assert!(label.len() <= 10, "{label} is too long for the pill");
             assert_eq!(label, label.to_ascii_uppercase());
         }

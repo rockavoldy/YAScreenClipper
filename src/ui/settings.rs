@@ -25,11 +25,16 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::controller::Intent;
+use crate::foreground::ForegroundApp;
+use crate::format;
 use crate::media::recorder::RateControl;
+use crate::policy::game::{basis, user_choice, Basis};
 use crate::power::PowerState;
+use crate::settings::GameOverride;
 use crate::state::SettingsPatch;
-use crate::ui::deck::{Deck, HotkeyAction};
-use crate::ui::format;
+use crate::platform::hotkeys::HotkeyAction;
+use crate::ui::deck::Deck;
 use crate::ui::theme::Palette;
 
 /// Buffer presets from the old settings panel.
@@ -56,7 +61,7 @@ impl Deck {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let settings = &self.settings;
+        let settings = &self.snapshot.settings;
 
         div()
             .flex()
@@ -407,14 +412,14 @@ impl Deck {
                     .gap_2()
                     .child(self.hotkey_row(
                         palette,
-                        "Save replay",
+                        HotkeyAction::Save.label(),
                         &settings.hotkey_save,
                         HotkeyAction::Save,
                         cx,
                     ))
                     .child(self.hotkey_row(
                         palette,
-                        "Arm / disarm",
+                        HotkeyAction::Toggle.label(),
                         &settings.hotkey_toggle,
                         HotkeyAction::Toggle,
                         cx,
@@ -461,7 +466,7 @@ impl Deck {
             .child(self.toggle_row(
                 palette,
                 "Organise by game",
-                "Save each clip into a subfolder named after the game.",
+                "Save clips of games into a subfolder named after the game.",
                 settings.organize_by_game,
                 cx,
                 |deck, value, cx| {
@@ -542,7 +547,7 @@ impl Deck {
             .child(self.toggle_row(
                 palette,
                 "Privacy mode",
-                "Stop recording whenever no game has focus, so clips never contain your desktop.",
+                "Record only while a game has focus. The buffer is cleared 5 s after you leave it.",
                 settings.privacy_pause_when_unfocused,
                 cx,
                 |deck, value, cx| {
@@ -603,6 +608,8 @@ impl Deck {
                     )
                 },
             ))
+            // --- games -----------------------------------------------------
+            .child(self.section(palette, "GAMES", self.games_list(palette, cx)))
             // --- maintenance ---------------------------------------------
             .child(self.section(
                 palette,
@@ -617,9 +624,9 @@ impl Deck {
                             .secondary()
                             .compact()
                             .label(retention_label(settings.auto_cleanup_days))
-                            .tooltip("Delete clips older than this at launch")
+                            .tooltip("Delete older clips at launch. Favourites and renamed clips are kept.")
                             .on_click(cx.listener(|deck, _ev, _window, cx| {
-                                let next = next_retention(deck.settings.auto_cleanup_days);
+                                let next = next_retention(deck.snapshot.settings.auto_cleanup_days);
                                 deck.apply_patch(
                                     SettingsPatch {
                                         auto_cleanup_days: Some(next),
@@ -636,11 +643,11 @@ impl Deck {
                             .label("Simulate device loss")
                             .tooltip("Exercise the encoder's recovery path")
                             .on_click(cx.listener(|deck, _ev, _window, cx| {
-                                deck.simulate_device_loss(cx);
+                                deck.handle_intent(Intent::SimulateDeviceLoss, cx);
                             })),
                     ),
             ))
-            .children(self.power_telemetry(palette, self.power.as_ref()))
+            .children(self.power_telemetry(palette, self.snapshot.power.as_ref()))
             // --- about ------------------------------------------------------
             .child(self.section(
                 palette,
@@ -666,12 +673,12 @@ impl Deck {
                                 div()
                                     .font_family(crate::ui::theme::MONO)
                                     .text_xs()
-                                    .text_color(if self.update_error {
+                                    .text_color(if self.snapshot.update_failed {
                                         palette.danger
                                     } else {
                                         palette.muted
                                     })
-                                    .child(self.update_status.clone()),
+                                    .child(self.snapshot.update_status.clone()),
                             ),
                     )
                     .child(
@@ -687,7 +694,7 @@ impl Deck {
                                     .label("Check for updates")
                                     .tooltip("Compare with the newest release on GitHub")
                                     .on_click(cx.listener(|deck, _ev, _window, cx| {
-                                        deck.check_for_updates(cx);
+                                        deck.handle_intent(Intent::CheckForUpdates, cx);
                                     })),
                             )
                             .child(
@@ -929,7 +936,7 @@ impl Deck {
         action: HotkeyAction,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let recording = self.recording_hotkey == Some(action);
+        let recording = self.snapshot.recording_hotkey == Some(action);
         let label = self.hotkey_badge_label(action, accelerator);
 
         div()
@@ -968,6 +975,100 @@ impl Deck {
             )
     }
 
+    /// The apps seen lately plus every app the user has marked, each with what
+    /// it counts as and a way to change that.
+    fn games_list(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let overrides = &self.snapshot.settings.game_overrides;
+        let rows: Vec<_> = listed_apps(&self.snapshot.recent_apps, overrides)
+            .into_iter()
+            .map(|app| {
+                let choice = user_choice(&app.exe, overrides);
+                let note = basis_note(basis(Some(&app), overrides));
+                self.game_row(palette, app.exe, note, choice, cx)
+            })
+            .collect();
+        let hint = if rows.is_empty() {
+            "Switch to an app once and it appears here."
+        } else {
+            "Privacy mode, auto-save and game folders follow this. Auto means fullscreen apps count as games, except common ones like browsers."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(rows)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child(hint),
+            )
+    }
+
+    fn game_row(
+        &self,
+        palette: Palette,
+        exe: String,
+        note: &'static str,
+        choice: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let options = [("Auto", None), ("Game", Some(true)), ("Not a game", Some(false))];
+        let buttons: Vec<_> = options
+            .into_iter()
+            .map(|(label, pick)| {
+                let target = exe.clone();
+                self.preset_button(
+                    palette,
+                    format!("game-{}-{}", slug(&exe), slug(label)),
+                    label.to_string(),
+                    choice == pick,
+                    cx,
+                    move |deck, cx| deck.set_game_override(&target, pick, cx),
+                )
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text)
+                            .truncate()
+                            .child(exe),
+                    )
+                    .child(
+                        div()
+                            .font_family(crate::ui::theme::MONO)
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child(note),
+                    ),
+            )
+            .child(div().flex().flex_row().gap_1().children(buttons))
+    }
+
+    fn set_game_override(&mut self, exe: &str, pick: Option<bool>, cx: &mut Context<Self>) {
+        self.apply_patch(
+            SettingsPatch {
+                game_overrides: Some(with_choice(&self.snapshot.settings.game_overrides, exe, pick)),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
     fn power_telemetry(
         &self,
         palette: Palette,
@@ -980,8 +1081,8 @@ impl Deck {
             power.battery_percent,
             format::gib(power.available_ram_bytes)
         );
-        let eco = if self.settings.adaptive_eco {
-            let input = crate::policy::eco::EcoInput::from_settings(&self.settings);
+        let eco = if self.snapshot.settings.adaptive_eco {
+            let input = crate::policy::eco::EcoInput::from_settings(&self.snapshot.settings);
             let decision = crate::policy::eco::decide_eco(power, &input);
             format!("ECO {}", if decision.active { decision.reason.as_str() } else { "idle" })
         } else {
@@ -1080,6 +1181,47 @@ pub fn slider_state(
         .min(min as f32)
         .step(step as f32)
         .default_value(value as f32)
+}
+
+/// Recent apps, then apps the user marked that were not seen lately. Those may
+/// be the ones to unmark.
+fn listed_apps(recent: &[ForegroundApp], overrides: &[GameOverride]) -> Vec<ForegroundApp> {
+    let mut apps = recent.to_vec();
+    for o in overrides {
+        if !apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&o.exe_name)) {
+            apps.push(ForegroundApp {
+                exe: o.exe_name.clone(),
+                fills_monitor: None,
+            });
+        }
+    }
+    apps
+}
+
+/// `overrides` with the user's pick for `exe` applied. `None` goes back to
+/// automatic.
+fn with_choice(overrides: &[GameOverride], exe: &str, pick: Option<bool>) -> Vec<GameOverride> {
+    let mut next: Vec<_> = overrides
+        .iter()
+        .filter(|o| !o.exe_name.eq_ignore_ascii_case(exe))
+        .cloned()
+        .collect();
+    next.extend(pick.map(|is_game| GameOverride {
+        exe_name: exe.to_ascii_lowercase(),
+        is_game,
+    }));
+    next
+}
+
+fn basis_note(basis: Basis) -> &'static str {
+    match basis {
+        Basis::UserChoice { is_game: true } => "Game: your choice",
+        Basis::UserChoice { is_game: false } => "Not a game: your choice",
+        Basis::FillsMonitor => "Game: fills the screen",
+        Basis::Windowed => "Not a game: runs in a window",
+        Basis::KnownNonGame | Basis::Shell => "Not a game: known app",
+        Basis::NoAnswer => "Unknown: could not read its window",
+    }
 }
 
 /// Click-to-cycle retention values, matching `CLEANUP_PRESETS` plus OFF.
@@ -1184,6 +1326,32 @@ mod tests {
         assert_eq!(retention_label(0), "Keep all");
         assert_eq!(retention_label(7), "7 days");
         assert_eq!(retention_label(60), "60 days");
+    }
+
+    fn app(exe: &str) -> ForegroundApp {
+        ForegroundApp {
+            exe: exe.into(),
+            fills_monitor: Some(true),
+        }
+    }
+
+    #[test]
+    fn a_marked_app_stays_listed_so_it_can_be_unmarked() {
+        let marked = with_choice(&[], "Old.exe", Some(true));
+        let listed = listed_apps(&[app("a.exe")], &marked);
+        let names: Vec<_> = listed.iter().map(|a| a.exe.as_str()).collect();
+        assert_eq!(names, ["a.exe", "old.exe"]);
+        // Listed once when it is also recent.
+        assert_eq!(listed_apps(&[app("old.exe")], &marked).len(), 1);
+    }
+
+    #[test]
+    fn picking_replaces_the_old_choice_and_auto_removes_it() {
+        let game = with_choice(&[], "a.exe", Some(true));
+        let not = with_choice(&game, "A.EXE", Some(false));
+        assert_eq!(not.len(), 1);
+        assert_eq!(user_choice("a.exe", &not), Some(false));
+        assert!(with_choice(&not, "a.exe", None).is_empty());
     }
 
     #[test]

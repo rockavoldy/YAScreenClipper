@@ -156,11 +156,10 @@ pub fn clip_saved(file_name: &str, duration_seconds: f32, trigger: &str) {
     show("clip-saved", "Clip saved", &body);
 }
 
-/// The one user-facing failure worth a toast: a save that was refused because
-/// privacy mode had gated the ring. Reported so the hotkey never appears to
-/// have done nothing.
-pub fn save_blocked(message: &str) {
-    show("save-blocked", "YAScreenClipper", message);
+/// Something the user must know even while the deck is hidden: nothing is being
+/// recorded, or a hotkey appeared to do nothing.
+pub fn problem(message: &str) {
+    show("problem", "YAScreenClipper", message);
 }
 
 #[cfg(test)]

@@ -50,8 +50,8 @@ Designed for gamers and creators who demand maximum FPS and instant clipping wit
 - **🖥️ DXGI Desktop Duplication & Direct3D 11:** Zero-copy GPU surface acquisition at 60–144 FPS with sub-millisecond frame latency.
 - **🎯 Native Hardware Encoding MFT:** Leverages Media Foundation hardware encoders (NVIDIA NVENC, AMD AMF, Intel QSV) for near-zero CPU usage.
 - **🎙️ Synchronized WASAPI Audio Loopback:** Dual capture for system output audio and microphone, encoded to AAC-LC at 48 kHz stereo on a unified QPC clock.
-- **🛡️ 100% Private & Zero Telemetry:** No user account, no login, no cloud upload, no telemetry sockets, and no background updater service. The only network call is a version probe against GitHub Releases (silent at launch, or on demand from Settings) — no analytics, no tracking.
-- **🔄 Release Notifications:** Settings → About & Updates probes the Releases feed and opens the download page. *(Signed in-app installation is deferred with the updater.)*
+- **🛡️ 100% Private & Zero Telemetry:** No user account, no login, no cloud upload, no telemetry sockets, and no background updater service. The only network call is a version check against GitHub Releases, made when you click `Check for updates` — no analytics, no tracking.
+- **🔄 Release Notifications:** `Check for updates` in Settings → About & Updates looks for a newer version and can open the download page. *(Signed in-app installation is deferred with the updater.)*
 - **💧 Ultra-Low Memory Footprint:** Keeps encoded packets in a circular RAM buffer (<100 MB RAM usage for 60 s history).
 - **🔄 Resilient GPU Recovery:** Automatically detects resolution switches, UAC prompts, or driver TDR resets (`DXGI_ERROR_DEVICE_RESET`) and re-arms Desktop Duplication seamlessly.
 
@@ -90,6 +90,8 @@ Choose your preferred flavor from the [Releases](https://github.com/rockavoldy/Y
 - **Updates:** Settings → About & Updates → `Check for updates` compares your version against the newest release and opens the download page.
 
 Saved clips are stored in `%USERPROFILE%\Videos\YAScreenClipper` (or `Videos\YAScreenClipper\<game>\` with *Organise by game*).
+
+If something goes wrong, `%APPDATA%\YAScreenClipper\yascreenclipper.log` says why. It stays on your PC; attach it when you report a problem.
 
 ---
 

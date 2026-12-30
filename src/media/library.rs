@@ -1,4 +1,4 @@
-//! Clip library: metadata scanning, thumbnail extraction and lossless
+//! Files the app makes: naming and retention, reading a frame, and lossless
 //! (stream-copy) trimming.
 //!
 //! Trimming never re-encodes. We pull *compressed* samples out of an
@@ -13,34 +13,6 @@ use serde::{Deserialize, Serialize};
 use super::recorder::{RecorderError, RResult, HNS_PER_SECOND};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClipMetadata {
-    pub id: String,
-    pub path: String,
-    pub file_name: String,
-    pub title: String,
-    pub duration_seconds: f32,
-    pub size_bytes: u64,
-    pub created_unix_ms: i64,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub has_audio: bool,
-    /// Per-game folder name (relative to the output root), e.g. "cs2". `None`
-    /// for clips saved at the root.
-    pub game: Option<String>,
-    /// `data:image/png;base64,...` - inlined so the webview needs no extra
-    /// filesystem scope for the gallery.
-    pub thumbnail: Option<String>,
-    /// Starred by the user (sidecar `clip_meta.json`). Defaults to false for
-    /// files with no stored metadata.
-    #[serde(default)]
-    pub favorite: bool,
-    /// User-added tags (sidecar `clip_meta.json`).
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrimResult {
     pub path: String,
     pub file_name: String,
@@ -51,167 +23,62 @@ pub struct TrimResult {
     pub snapped_start_seconds: f32,
 }
 
-pub fn scan_directory(dir: &Path, with_thumbnails: bool) -> RResult<Vec<ClipMetadata>> {
-    scan_directory_impl(dir, with_thumbnails, &ProbeCache::path())
+/// How many folders below the output folder clips are looked for.
+const MAX_SCAN_DEPTH: u32 = 2;
+
+const CLIP_NAME_PREFIX: &str = "YAScreenClipper_";
+const CLIP_NAME_TIME: &str = "%Y-%m-%d_%H-%M-%S";
+
+/// The file name a clip saved at `at` gets.
+pub fn clip_file_name(at: chrono::NaiveDateTime) -> String {
+    format!("{CLIP_NAME_PREFIX}{}.mp4", at.format(CLIP_NAME_TIME))
 }
 
-/// Shared scan core with an injectable cache file path: `scan_directory` uses
-/// the default AppData location, while the unit tests point it at a temp file
-/// so the real machine's cache is never touched.
-fn scan_directory_impl(
-    dir: &Path,
-    with_thumbnails: bool,
-    cache_path: &Path,
-) -> RResult<Vec<ClipMetadata>> {
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)?;
-        return Ok(Vec::new());
-    }
-    let mut cache = ProbeCache::load_from(cache_path);
-    let mut clips = Vec::new();
-    let mut dirty = false;
-    let mut seen = std::collections::HashSet::new();
-    scan_into(dir, dir, 0, with_thumbnails, &mut clips, &mut cache, &mut seen, &mut dirty)?;
-    // Drop cache entries for clips that no longer exist (deleted or moved) so
-    // the cache file never grows without bound across hundreds of sessions.
-    let before = cache.entries.len();
-    cache.entries.retain(|k, _| seen.contains(k));
-    if cache.entries.len() != before {
-        dirty = true;
-    }
-    if dirty {
-        cache.save_to(cache_path);
-    }
-    clips.sort_by(|a, b| b.created_unix_ms.cmp(&a.created_unix_ms));
-    Ok(clips)
+/// Whether the app itself chose this name. Retention only deletes files that
+/// pass, so everything else in the output folder is safe from it, including
+/// clips the user renamed.
+pub fn is_generated_clip_name(name: &str) -> bool {
+    name.strip_prefix(CLIP_NAME_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".mp4"))
+        .and_then(|time| chrono::NaiveDateTime::parse_from_str(time, CLIP_NAME_TIME).ok())
+        // The parser also accepts unpadded numbers; the app never writes them.
+        .is_some_and(|at| clip_file_name(at) == name)
 }
 
-/// Recursive scan (max depth 2: per-game folders). `game` is derived from the
-/// folder name relative to the output root, so clips saved by the per-game
-/// organisation keep their tag across restarts without any sidecar files.
-fn scan_into(
-    root: &Path,
-    dir: &Path,
-    depth: u32,
-    with_thumbnails: bool,
-    out: &mut Vec<ClipMetadata>,
-    cache: &mut ProbeCache,
-    seen: &mut std::collections::HashSet<String>,
-    dirty: &mut bool,
-) -> RResult<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else { continue };
-        if file_type.is_dir() {
-            if depth < 2 {
-                scan_into(root, &path, depth + 1, with_thumbnails, out, cache, seen, dirty)?;
+/// Clips the app created before `cutoff_unix_ms`, in `dir` and its per-game
+/// folders. Looks at names and timestamps only, so no video file is opened.
+pub fn generated_clips_before(dir: &Path, cutoff_unix_ms: i64) -> RResult<Vec<PathBuf>> {
+    fn walk(dir: &Path, depth: u32, cutoff: i64, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_dir() {
+                if depth < MAX_SCAN_DEPTH {
+                    // An unreadable subfolder only hides its own clips.
+                    let _ = walk(&entry.path(), depth + 1, cutoff, out);
+                }
+                continue;
             }
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-
-        let is_video = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "mov"))
-            .unwrap_or(false);
-        if !is_video {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
-        let created_unix_ms = meta
-            .created()
-            .or_else(|_| meta.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        let file_name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        // Probe cache hit (size + mtime unchanged) skips the MF open entirely.
-        let key = path.to_string_lossy().to_string();
-        seen.insert(key.clone());
-        let mod_ms = modified_ms(&meta);
-        let size = meta.len();
-        let probe = match cache.entries.get(&key) {
-            Some(c) if c.size_bytes == size && c.modified_ms == mod_ms && mod_ms != 0 => {
-                c.probe.clone()
+            if !file_type.is_file()
+                || !is_generated_clip_name(&entry.file_name().to_string_lossy())
+            {
+                continue;
             }
-            _ => {
-                let p = probe(&path).unwrap_or_default();
-                cache.entries.insert(
-                    key.clone(),
-                    CachedProbe {
-                        size_bytes: size,
-                        modified_ms: mod_ms,
-                        probe: p.clone(),
-                    },
-                );
-                *dirty = true;
-                p
+            let Ok(meta) = entry.metadata() else { continue };
+            // Unknown age: keep it.
+            if created_ms(&meta).is_some_and(|created| created < cutoff) {
+                out.push(entry.path());
             }
-        };
-        let thumbnail = if with_thumbnails {
-            extract_thumbnail(&path, (probe.duration_seconds * 0.25).clamp(0.2, 8.0)).ok()
-        } else {
-            None
-        };
-
-        // Per-game tag = the folder name relative to the output root.
-        let game = path
-            .parent()
-            .and_then(|p| p.strip_prefix(root).ok())
-            .filter(|rel| !rel.as_os_str().is_empty())
-            .map(|rel| rel.to_string_lossy().to_string());
-        let id_key = key.clone();
-
-        out.push(ClipMetadata {
-            id: format!("{:x}", fnv1a(id_key.as_bytes()) ^ created_unix_ms as u64),
-            path: path.to_string_lossy().to_string(),
-            title: pretty_title(&file_name),
-            file_name,
-            duration_seconds: probe.duration_seconds,
-            size_bytes: meta.len(),
-            created_unix_ms,
-            width: probe.width,
-            height: probe.height,
-            fps: probe.fps,
-            has_audio: probe.has_audio,
-            game,
-            thumbnail,
-            favorite: false,
-            tags: Vec::new(),
-        });
+        }
+        Ok(())
     }
-    Ok(())
+    let mut out = Vec::new();
+    walk(dir, 0, cutoff_unix_ms, &mut out)?;
+    Ok(out)
 }
 
 pub fn delete_clip(path: &Path) -> RResult<()> {
     std::fs::remove_file(path)?;
     Ok(())
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x1000_0000_01b3);
-    }
-    h
-}
-
-fn pretty_title(file_name: &str) -> String {
-    file_name
-        .trim_end_matches(".mp4")
-        .replace("YAScreenClipper_", "Clip ")
-        .replace('_', " ")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,70 +90,13 @@ pub struct ProbeResult {
     pub has_audio: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Persistent probe cache
-// ---------------------------------------------------------------------------
-//
-// Probing a clip opens a Media Foundation source reader (tens of ms per file).
-// With thousands of clips the gallery scan would take minutes on every launch.
-// The cache keyed on (size, mtime) makes rescanning O(files) of stat calls and
-// only re-probes clips that actually changed on disk. The file lives in AppData
-// next to `clip_meta.json`, never inside the user's clips folder.
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CachedProbe {
-    size_bytes: u64,
-    modified_ms: i64,
-    probe: ProbeResult,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct ProbeCache {
-    entries: std::collections::HashMap<String, CachedProbe>,
-}
-
-impl ProbeCache {
-    fn path() -> PathBuf {
-        #[cfg(windows)]
-        {
-            if let Ok(appdata) = std::env::var("APPDATA") {
-                return PathBuf::from(appdata).join("YAScreenClipper").join("probe_cache.json");
-            }
-        }
-        std::env::temp_dir().join("YAScreenClipper").join("probe_cache.json")
-    }
-
-    fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_to(&self, path: &Path) {
-        let Ok(json) = serde_json::to_string(self) else {
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Atomic-ish write: a crash mid-write must never leave a truncated
-        // cache behind (the next launch would just fall back to re-probing).
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-}
-
-/// Modified-time in ms, or 0 when the FS cannot report it (forces a re-probe,
-/// which is always correct, just slower).
-fn modified_ms(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
+/// Creation time in ms, falling back to the modified time.
+fn created_ms(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.created()
+        .or_else(|_| meta.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 impl Default for ProbeResult {
@@ -398,7 +208,7 @@ mod imp {
                 if let Ok(rate) = t.GetUINT64(&MF_MT_FRAME_RATE) {
                     let num = (rate >> 32) as u32;
                     let den = (rate & 0xFFFF_FFFF) as u32;
-                    out.fps = if den > 0 { num / den } else { num };
+                    out.fps = num.checked_div(den).unwrap_or(num);
                 }
             }
             out.has_audio = reader
@@ -670,38 +480,9 @@ pub fn probe(path: &Path) -> RResult<ProbeResult> {
     imp::probe(path)
 }
 
-/// Small (~<=400 px) PNG bytes for the library cards.
-///
-/// This is the primitive the GPUI build uses: `thumbs::cache` decodes it into a
-/// `RenderImage` directly. Nothing in the UI path base64-encodes a thumbnail
-/// any more — that encoding existed only so the webview could inline an
-/// `<img src>` without a filesystem scope.
-pub fn extract_thumbnail_bytes(path: &Path, at_seconds: f32) -> RResult<Vec<u8>> {
-    extract_frame_png_bytes(path, at_seconds, 400)
-}
-
 /// PNG at any requested width (`0` = native resolution), as raw bytes.
 pub fn extract_frame_png_bytes(path: &Path, at_seconds: f32, max_width: u32) -> RResult<Vec<u8>> {
     imp::extract_frame_png(path, at_seconds, max_width)
-}
-
-/// `data:image/png;base64,...` form.
-///
-/// Kept because `ClipMetadata::thumbnail` is a serialized field that must stay
-/// byte-compatible with an older `settings`/scan payload; the GPUI scan does
-/// not populate it (thumbnails are lazy) so this is not on the hot path.
-pub fn extract_thumbnail(path: &Path, at_seconds: f32) -> RResult<String> {
-    extract_frame_png(path, at_seconds, 400)
-}
-
-/// Base64 data-URL form of [`extract_frame_png_bytes`].
-pub fn extract_frame_png(path: &Path, at_seconds: f32, max_width: u32) -> RResult<String> {
-    use base64::Engine;
-    let png = extract_frame_png_bytes(path, at_seconds, max_width)?;
-    Ok(format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(&png)
-    ))
 }
 
 pub fn trim_stream_copy(
@@ -742,7 +523,9 @@ pub fn trim_stream_copy(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{scan_directory_impl, suggested_trim_path, ProbeCache};
+    use super::{
+        clip_file_name, is_generated_clip_name, suggested_trim_path,
+    };
 
     /// Unique temp dir per test process so parallel runs never collide.
     fn temp_dir(tag: &str) -> PathBuf {
@@ -752,6 +535,25 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_names_the_app_generates_are_recognised() {
+        let now = chrono::Local::now().naive_local();
+        assert!(is_generated_clip_name(&clip_file_name(now)));
+        assert!(is_generated_clip_name("YAScreenClipper_2026-12-30_09-05-07.mp4"));
+        for other in [
+            "holiday.mp4",
+            "ClipFlow_2025-01-02_03-04-05.mp4",
+            "YAScreenClipper_best round.mp4",
+            "YAScreenClipper_2026-12-30_09-05-07_trim.mp4",
+            "YAScreenClipper_2026-12-30_09-05-07.mkv",
+            "YAScreenClipper_2026-13-30_09-05-07.mp4",
+            "YAScreenClipper_2026-12-3_9-5-7.mp4",
+            "my YAScreenClipper_2026-12-30_09-05-07.mp4",
+        ] {
+            assert!(!is_generated_clip_name(other), "{other}");
+        }
     }
 
     #[test]
@@ -809,126 +611,5 @@ mod tests {
         // A bare relative file name still gets a sane sibling path.
         let got = suggested_trim_path(Path::new("bare.mp4"));
         assert_eq!(got, PathBuf::from("bare_trim.mp4"));
-    }
-
-    // ------------------------------------------------------------- probe cache
-    // The cache tests exercise the full scan against real temp files with an
-    // injected cache path. The video bytes are garbage on purpose: the cache
-    // keys on (size, mtime) and a probe failure just yields default metadata,
-    // so the hit/miss/prune/atomic-save mechanics are what is under test.
-    // The `mod_ms == 0` re-probe branch (filesystems that cannot report an
-    // mtime) is deliberately not tested — it is impossible to force
-    // `modified()` to fail on a real file.
-
-    fn write_fake_clip(dir: &Path, name: &str, bytes: usize) -> PathBuf {
-        let p = dir.join(name);
-        std::fs::write(&p, vec![0u8; bytes]).unwrap();
-        p
-    }
-
-    fn cache_path(dir: &Path) -> PathBuf {
-        dir.join("probe_cache.json")
-    }
-
-    fn key_of(path: &Path) -> String {
-        path.to_string_lossy().to_string()
-    }
-
-    #[test]
-    fn cache_miss_writes_and_persists_entries() {
-        let dir = temp_dir("miss");
-        write_fake_clip(&dir, "a.mp4", 1000);
-        write_fake_clip(&dir, "b.mp4", 2000);
-
-        let clips = scan_directory_impl(&dir, false, &cache_path(&dir)).unwrap();
-        assert_eq!(clips.len(), 2);
-
-        // Every clip was probed (miss) and the cache was persisted for reuse.
-        let cache = ProbeCache::load_from(&cache_path(&dir));
-        assert_eq!(cache.entries.len(), 2);
-        assert!(cache.entries.contains_key(&key_of(&dir.join("a.mp4"))));
-        assert!(cache.entries.contains_key(&key_of(&dir.join("b.mp4"))));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn unchanged_scan_hits_cache_without_rewriting_it() {
-        let dir = temp_dir("hit");
-        write_fake_clip(&dir, "a.mp4", 1000);
-        let _ = scan_directory_impl(&dir, false, &cache_path(&dir)).unwrap();
-
-        let before = std::fs::metadata(cache_path(&dir))
-            .unwrap()
-            .modified()
-            .unwrap();
-        let clips = scan_directory_impl(&dir, false, &cache_path(&dir)).unwrap();
-        let after = std::fs::metadata(cache_path(&dir))
-            .unwrap()
-            .modified()
-            .unwrap();
-
-        assert_eq!(clips.len(), 1);
-        // Full hit -> nothing dirty -> the cache file is not rewritten.
-        // (mtime comparison assumes NTFS-class granularity, i.e. the Windows
-        // target; on a coarse-granularity FS a rewrite within the same window
-        // would false-pass, so this is a proxy for "file untouched".)
-        assert_eq!(before, after);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn changed_file_reprobes_and_updates_its_entry() {
-        let dir = temp_dir("reprobe");
-        let p = write_fake_clip(&dir, "a.mp4", 1000);
-        let _ = scan_directory_impl(&dir, false, &cache_path(&dir)).unwrap();
-
-        // Grow the file -> (size, mtime) mismatch -> cache miss -> re-probe
-        // and persist the fresh entry.
-        std::fs::write(&p, vec![0u8; 5000]).unwrap();
-        let clips = scan_directory_impl(&dir, false, &cache_path(&dir)).unwrap();
-        assert_eq!(clips.len(), 1);
-        // Mirrors the real file size only (comes from `meta.len()`, not the
-        // cache) — the cache assertion below is the one that proves the
-        // re-probe happened and the stale entry was replaced.
-        assert_eq!(clips[0].size_bytes, 5000);
-
-        let cache = ProbeCache::load_from(&cache_path(&dir));
-        assert_eq!(cache.entries[&key_of(&p)].size_bytes, 5000);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn deleted_clips_are_pruned_from_the_cache() {
-        let dir = temp_dir("prune");
-        write_fake_clip(&dir, "keep.mp4", 1000);
-        let gone = write_fake_clip(&dir, "gone.mp4", 2000);
-        let _ = scan_directory_impl(&dir, false, &cache_path(&dir)).unwrap();
-        assert!(ProbeCache::load_from(&cache_path(&dir))
-            .entries
-            .contains_key(&key_of(&gone)));
-
-        std::fs::remove_file(&gone).unwrap();
-        let clips = scan_directory_impl(&dir, false, &cache_path(&dir)).unwrap();
-        assert_eq!(clips.len(), 1);
-        assert!(!ProbeCache::load_from(&cache_path(&dir))
-            .entries
-            .contains_key(&key_of(&gone)));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn save_is_atomic_and_leaves_no_temp_file() {
-        let dir = temp_dir("atomic");
-        write_fake_clip(&dir, "a.mp4", 1000);
-        let _ = scan_directory_impl(&dir, false, &cache_path(&dir)).unwrap();
-
-        let cp = cache_path(&dir);
-        assert!(cp.exists());
-        // The rename path is the atomic one: no .tmp may be left behind.
-        assert!(!cp.with_extension("json.tmp").exists());
-        // And what was saved round-trips back into the same entries.
-        let cache = ProbeCache::load_from(&cp);
-        assert_eq!(cache.entries.len(), 1);
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

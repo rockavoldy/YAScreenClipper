@@ -8,13 +8,13 @@
 //! **Handle discipline:** the capture engine is pinned to `windows 0.58`,
 //! while this module and `tray-icon`/`global-hotkey` use `windows-sys 0.61`.
 //! A typed `HWND` must never cross that boundary, so every function here takes
-//! and returns a bare `isize`. Callers obtain the value once from
-//! `Window::window_handle()` and store it; they never hold a typed handle.
+//! and returns a bare `isize`, starting with [`hwnd`]; nobody else holds a typed
+//! handle.
 //!
 //! Everything here is best-effort: a failed `SetWindowDisplayAffinity` on
 //! Windows 10 pre-2004 must not abort an otherwise healthy save.
 
-use gpui_kit::App;
+use gpui_kit::{App, Window};
 
 /// Runs an HWND operation once the current gpui update has finished.
 ///
@@ -30,6 +30,15 @@ use gpui_kit::App;
 /// `App::flush_effects`, still under the borrow.
 pub fn defer(cx: &App, f: impl FnOnce() + 'static) {
     cx.spawn(async move |_cx| f()).detach();
+}
+
+/// The native handle behind a window. It exists as soon as the window does.
+pub fn hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
 }
 
 /// Applies (or clears) `HWND_TOPMOST`. `SetWindowPos` is used instead of
@@ -55,30 +64,35 @@ pub fn set_topmost(hwnd: isize, topmost: bool) {
     }
 }
 
-/// `ShowWindow(SW_HIDE)` / `ShowWindow(SW_SHOW)`. Hiding rather than destroying
-/// is what keeps the capture engine and the tray icon alive when the user
-/// "closes" the deck with `minimize_to_tray` on.
-pub fn set_visible(hwnd: isize, visible: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
+/// Hides the deck. Hiding rather than destroying is what keeps the capture
+/// engine and the tray icon alive when the user "closes" it with
+/// `minimize_to_tray` on.
+pub fn hide(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
     if hwnd == 0 {
         return;
     }
     unsafe {
-        ShowWindow(hwnd as _, if visible { SW_SHOW } else { SW_HIDE });
+        ShowWindow(hwnd as _, SW_HIDE);
     }
 }
 
-/// Brings the deck to the front after a tray click or a "safe to raise" save.
-/// Callers must gate this on [`crate::state::safe_to_raise`]: activating the
-/// window while an exclusive-fullscreen game has focus minimises the game.
-pub fn activate(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+/// Shows the deck, if it was hidden or minimised, and brings it to the front.
+/// Unless the user asked for it, callers must gate this on
+/// [`crate::state::safe_to_raise`]: activating the window while an
+/// exclusive-fullscreen game has focus minimises the game.
+pub fn show(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
     if hwnd == 0 {
         return;
     }
     unsafe {
-        // Restore first: a minimised window cannot be focused.
-        ShowWindow(hwnd as _, SW_RESTORE);
+        // A minimised window cannot be focused. Restoring any other one would
+        // undo a maximised window.
+        let command = if IsIconic(hwnd as _) != 0 { SW_RESTORE } else { SW_SHOW };
+        ShowWindow(hwnd as _, command);
         SetForegroundWindow(hwnd as _);
     }
 }
@@ -257,8 +271,8 @@ mod tests {
         // Guards the "HWND not captured yet" path: the first frame may render
         // before `window_handle()` was read, and none of these may panic.
         set_topmost(0, true);
-        set_visible(0, false);
-        activate(0);
+        hide(0);
+        show(0);
         set_capture_excluded(0, true);
     }
 }

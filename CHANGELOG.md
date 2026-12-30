@@ -14,10 +14,25 @@ IPC layer are gone.
   a gamepad button records it as `Pad+<n>` in the same `hotkeySave` /
   `hotkeyToggle` field as a keyboard chord; the badge shows `Button 0`,
   `Button 1`, etc. `gilrs` drives the backend so controllers Windows does not
-  expose through XInput work too.
+  expose through XInput work too. Controllers are only polled while a button is
+  bound or being recorded.
+- **A log file.** Release builds used to discard their log. It is now in
+  `%APPDATA%\YAScreenClipper\yascreenclipper.log`, crashes included. At 1 MB it
+  becomes `yascreenclipper.old.log`, so the two never take more than 2 MB. Nothing
+  is sent anywhere.
 
 ### Changed
 
+- **Only games count as games.** Anything except Explorer and YAScreenClipper used
+  to count, so privacy mode recorded browsers and chat apps, auto-save fired after
+  leaving any app, and every app got its own clip folder. Now an app counts as a
+  game when its window fills the monitor and it isn't a common non-game such as a
+  browser. Settings → Games lists recent apps, says what each one counts as, and
+  lets you override it (new `gameOverrides` field). A game that runs in a window
+  needs that once. If Windows can't identify the focused app, privacy mode keeps
+  recording, so `Alt+C` still works.
+- **Auto-save on game exit survives a brief gap.** Windows often reports no focused
+  window while a fullscreen game closes, and the save was skipped then.
 - **Native UI (gpui-kit 1.2 / gpui 0.3).** One window, one Rust view tree.
   No WebView2 runtime, no Node build step, no IPC bridge. The release artifact
   is a single `yascreenclipper.exe` plus the usual NSIS/MSI installers.
@@ -122,6 +137,62 @@ IPC layer are gone.
   VBR / CQ, a 1/2/5-second GOP, and a CQ target (70/80/90/95), persisted as
   `rateControl`, `gopSeconds` and `qualityLevel` with backward-compatible
   defaults.
+- **Automatic clean-up only deletes clips the app made.** "Delete older clips at
+  launch" used to remove every old mp4, mkv and mov up to two folders below the
+  output folder, including personal videos and favourites. It now needs the
+  generated `YAScreenClipper_<date>_<time>.mp4` name and skips favourites.
+  Renamed clips are kept. If `clip_meta.json` can't be read, nothing is deleted.
+- **A damaged `settings.json` is no longer wiped.** The original is kept as
+  `settings.json.bad` and the status line says so. A file that exists but can't
+  be read is never written to, a missing key falls back to its own default
+  instead of resetting everything, and a normal launch no longer rewrites the
+  file. Settings and clip metadata are saved through a temporary file, so a crash
+  while saving can't damage them.
+- **Privacy mode covers audio and the first seconds after arming.** Microphone
+  and system audio used to stay in memory while capture was paused, and the pause
+  took about 6 seconds to start after launch. The gate is now set before the
+  engine starts and checked where packets are stored, for audio and video. Audio
+  no longer grows without limit when there is no video.
+- **A longer buffer takes effect while armed.** The memory limit stayed at the
+  size of the old buffer, so going from 60 s to 300 s held only about 95 s.
+- **Hotkeys recover from a conflict at startup.** Each one is registered on its
+  own, so losing one combo no longer disables both. The status line names the
+  combo that failed, and choosing a new one (or the same one again) registers it
+  without a restart. Rebinding used to report success and do nothing.
+- **The app can't become unreachable.** Closing the window hides it only when the
+  tray icon exists; otherwise it quits. Starting the app a second time shows the
+  running copy instead of starting another recorder.
+- **Arm, disarm, restart and quit no longer overlap.** The engine handles them one
+  at a time and reads the settings when each one's turn comes, so quick bitrate
+  changes always end on the newest value and a queued restart can't re-arm a
+  disarmed buffer. Quitting lets a running save finish and gives up on a stuck
+  encoder after 5 seconds.
+- **Auto-save and arming at launch take turns with everything else.** Both used to
+  start even while a save or restart was running. Several encoder changes in a row
+  now lead to one extra restart instead of one each. A failed auto-save, and a
+  buffer that could not be armed at launch, are now shown on the status line.
+- **"Launch at startup" starts hidden, as it says.** Signing in used to open the
+  window. It still opens if there is a start-up problem to show, or no tray icon to
+  open it with. An existing startup entry is updated the next time the app runs. If
+  the buffer can't be armed at launch, a notification says that nothing is being
+  recorded.
+- **"Play a sound on save" plays a sound.** Nothing read the setting since the
+  migration. It is on by default and uses the Windows notification sound. With
+  system audio captured, the chime can be heard in the next clip.
+- **Showing the deck keeps it maximised.** Opening it from the tray used to restore
+  a maximised window to its normal size.
+- **Saving no longer decodes a thumbnail.** Nothing displayed it.
+- **Pressing a hotkey while recording a new one no longer triggers it.** Windows
+  hands a registered combo to the app before the window sees it, so choosing the
+  current combo saved a clip and left the badge waiting.
+- **ECO survives re-arming and settings changes.** Both used to restore the full
+  buffer while ECO was active. ECO also works again after being switched off and
+  on. The 30 fps cap is gone: it was calculated but never applied.
+- **A rejected settings change leaves nothing behind.** If a hotkey, the startup
+  entry, the output folder or the save fails, the whole change is undone. Parts of
+  it used to stay in memory and could be saved later.
+- **A failed save no longer leaves the deck on SAVING**, and stopping the buffer
+  during a save no longer shows it as armed afterwards.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 
@@ -131,8 +202,8 @@ code are retained so a later plan can restore them without a migration.
 - **REC HUD / overlay** — no always-on-top control panel. `hud_enabled` and
   `hud_position` are still persisted and inert.
 - **Video playback, trimmer, split-at-playhead, PNG snapshot and GIF export** —
-  clicking a clip opens it in the system player instead. `split_at_seconds` and
-  its tests are retained; the engine's `trim_stream_copy`/GIF code is untouched.
+  "Open clips folder" in the tray menu is the way to the clips. `split_at_seconds`
+  and its tests are retained, as is the engine's `trim_stream_copy`/GIF code.
 - **Per-game profile editor and the profile auto-switch loop** — profiles are
   still seeded, persisted and applied through the same code path, but there is no
   editor UI.
@@ -152,17 +223,20 @@ code are retained so a later plan can restore them without a migration.
   gone there is nothing left for that directory to separate, so `cargo build`,
   `cargo test` and `cargo packager` now run from the root and the icon set
   lives in `icons/`.
-- Dependencies: `tauri`, all `tauri-plugin-*`, `tokio`.
+- The clip library: scanning, thumbnails, the probe cache, renaming, deleting,
+  tags and editing favourites. It has no UI since the migration and is not coming
+  back. Favourites already in `clip_meta.json` still protect clips from automatic
+  clean-up, and the app never writes that file.
+- Dependencies: `tauri`, all `tauri-plugin-*`, `tokio`, `base64`.
 - The `headless-sim` feature, its synthetic capture backend and the non-Windows
   platform stubs. The crate now builds for Windows only.
 
 ### Fixed along the way
 
 - **A hotkey conflict can no longer stop the app from opening.** If the OS
-  refuses the accelerator (another app already owns `Alt+C`), the app used to
-  retry the very same combo and panic when that failed too. It now keeps the
-  bindings unregistered and stays open: the deck buttons and the tray menu
-  still work and the user can rebind.
+  refused the accelerator (another app already owns `Alt+C`), the app used to
+  retry the very same combo and panic when that failed too. It now stays open:
+  the deck buttons and the tray menu still work and the user can rebind.
 - **The global-hotkey tests no longer touch the OS.** Registering a global
   hotkey is exclusive per process, so the tests that exercised the real
   manager could collide with each other. The registration logic now sits behind
@@ -177,12 +251,18 @@ code are retained so a later plan can restore them without a migration.
 
 ### Tests
 
-- **174 Rust unit tests**, up from 8: the frontend Vitest suites were ported
-  one-for-one (privacy-gate hysteresis, ECO decision + hysteresis, selection
-  ranges, gallery filter/sort/persistence, `split_at_seconds`), plus new tests
-  for the accelerator formatter, autostart command line, CF_HDROP edge cases,
-  save-gate reasons, telemetry formatting, thumbnail decoding and the hotkey
-  registration ordering.
+- **236 Rust unit tests**, up from 8: the frontend Vitest suites that still apply
+  were ported (privacy-gate hysteresis, ECO decision + hysteresis,
+  `split_at_seconds`), plus new tests for the accelerator formatter, autostart
+  command line, CF_HDROP edge cases, save-gate reasons, telemetry formatting and
+  the hotkey registration ordering.
+- The ring buffer moved from `media/recorder.rs` to `media/ring.rs` and has tests
+  for the first time.
+- What the app does moved from the window (`ui/deck.rs`) to `controller.rs`, which
+  has no UI types, so overlapping operations are tested without a window.
+- CI fails on clippy warnings. The existing ones are fixed.
+- A release is one choice: major, minor or patch. The workflow bumps `Cargo.toml`
+  itself, and only commits and tags once the build succeeded.
 
 ## [1.4.2] - 2026-08-11
 

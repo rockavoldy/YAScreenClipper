@@ -47,7 +47,6 @@ thiserror = "2.0.6"
 log = "0.4.22"
 env_logger = "0.11.5"
 chrono = { version = "0.4.39", features = ["clock"] }
-base64 = "0.22.1"
 # HWND acquisition from a gpui `Window`. Cross-platform crate: the trait is
 # implemented for `Window` on every backend, only the Win32 arm is used.
 raw-window-handle = "0.6"
@@ -75,11 +74,14 @@ color_quant = "1.1"
 gilrs = "0.11.2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_Networking_WinHttp",
     "Win32_System_Registry",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
