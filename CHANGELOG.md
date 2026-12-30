@@ -211,6 +211,12 @@ IPC layer are gone.
   frame while the next one was written over it. A frame now stays untouched until
   the encoder has released it. A still screen is no longer converted again for every
   frame, which leaves more of the GPU to the game.
+- **Choosing what is already selected no longer empties the buffer.** Clicking the
+  current FPS, codec or another encoder setting restarted the encoder all the same.
+  It now restarts only when something really changes.
+- **Changing the bitrate restarts the encoder once.** Typing `30000` started it at
+  3000 kbps on the way, and every click on − or + restarted it. The new value is
+  now applied when it has stayed the same for a moment, or when you leave the field.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 

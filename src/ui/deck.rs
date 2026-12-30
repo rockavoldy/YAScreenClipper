@@ -29,6 +29,7 @@ use gpui_kit::*;
 use crate::controller::{Controller, Effect, Intent, Snapshot};
 use crate::format;
 use crate::state::SettingsPatch;
+use crate::ui::bitrate::{BitrateEdit, SETTLE};
 use crate::ui::capture_card as capture;
 use crate::ui::theme::Palette;
 
@@ -62,9 +63,12 @@ pub struct Deck {
     // --- settings controls ------------------------------------------------
     // Slider and input state must outlive a frame, so the entities are owned
     // by the deck and created once. Slider `Release` events persist, which
-    // keeps `settings.save()` off the drag path; the bitrate field persists on
-    // `Change` events that parse to an in-range value (see `parse_bitrate`).
+    // keeps `settings.save()` off the drag path; a typed or stepped bitrate is
+    // applied once it settles (see `BitrateEdit`) or the field loses focus.
     pub bitrate_input: Entity<gpui_kit::component::input::InputState>,
+    bitrate_edit: BitrateEdit,
+    /// Applies `bitrate_edit` when it runs out. Dropping it cancels it.
+    bitrate_timer: Option<Task<()>>,
     pub game_volume_slider: Entity<gpui_kit::component::slider::SliderState>,
     pub mic_volume_slider: Entity<gpui_kit::component::slider::SliderState>,
 }
@@ -114,47 +118,46 @@ impl Deck {
             focus,
             monitors: crate::media::recorder::enumerate_monitors(),
             bitrate_input,
+            bitrate_edit: BitrateEdit::default(),
+            bitrate_timer: None,
             game_volume_slider,
             mic_volume_slider,
         };
-        // Bitrate commits: `Change` persists in-range numbers as they are
-        // typed (intermediate keystrokes never touch `settings.json`), and
-        // `Blur` reverts rejected text to the applied value.
+        // Bitrate: `Change` only notes what was typed, so that "30000" does
+        // not restart the encoder at "3000" on the way. `Blur` applies it at
+        // once and puts rejected text back to the applied value.
         cx.subscribe(
             &deck.bitrate_input.clone(),
-            |deck, state, event: &InputEvent, cx| {
-                match event {
-                    InputEvent::Change => {
-                        let text = state.read(cx).value();
-                        let Some(value) = crate::ui::settings::parse_bitrate(&text) else {
-                            return;
-                        };
-                        if value == deck.snapshot.settings.bitrate_kbps {
-                            return;
-                        }
-                        deck.apply_patch(
-                            SettingsPatch {
-                                bitrate_kbps: Some(value),
-                                ..Default::default()
-                            },
-                            cx,
-                        );
-                    }
-                    InputEvent::Blur => {
-                        let text = state.read(cx).value();
-                        if text.trim() != deck.snapshot.settings.bitrate_kbps.to_string().as_str() {
-                            deck.revert_bitrate_text(cx);
-                            deck.ask(cx, |controller| {
-                                controller.warn(
-                                    "Bitrate unchanged",
-                                    "Enter a value from 3000 to 30000 kbps.",
-                                );
-                                Vec::new()
-                            });
-                        }
-                    }
-                    _ => {}
+            |deck, state, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let text = state.read(cx).value();
+                    let applied = deck.snapshot.settings.bitrate_kbps;
+                    let pending = deck.bitrate_edit.typed(&text, applied);
+                    deck.settle_bitrate_later(pending, cx);
                 }
+                InputEvent::Blur => {
+                    let text = state.read(cx).value();
+                    if crate::ui::settings::parse_bitrate(&text).is_some() {
+                        deck.commit_bitrate(cx);
+                        // They differ if the text was written another way.
+                        let applied = deck.snapshot.settings.bitrate_kbps.to_string();
+                        if *text != *applied {
+                            deck.revert_bitrate_text(cx);
+                        }
+                    } else {
+                        deck.bitrate_timer = None;
+                        deck.bitrate_edit.settle();
+                        deck.revert_bitrate_text(cx);
+                        deck.ask(cx, |controller| {
+                            controller.warn(
+                                "Bitrate unchanged",
+                                "Enter a value from 3000 to 30000 kbps.",
+                            );
+                            Vec::new()
+                        });
+                    }
+                }
+                _ => {}
             },
         )
         .detach();
@@ -218,27 +221,49 @@ impl Deck {
     }
 
     /// Steps the bitrate by `delta` kbps, clamping to the numeric range. The
-    /// field text is echoed back because the value may have been clamped.
+    /// result shows in the field at once and is applied when it settles.
     pub fn step_bitrate(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::ui::settings::{BITRATE_MAX, BITRATE_MIN};
-        let next = (self.snapshot.settings.bitrate_kbps as i32 + delta)
-            .clamp(BITRATE_MIN as i32, BITRATE_MAX as i32) as u32;
-        self.apply_patch(
-            SettingsPatch {
-                bitrate_kbps: Some(next),
-                ..Default::default()
-            },
-            cx,
-        );
-        let text = self.snapshot.settings.bitrate_kbps.to_string();
+        let applied = self.snapshot.settings.bitrate_kbps;
+        let next = self.bitrate_edit.stepped(delta, applied);
+        // `set_value` emits no `Change`, so the timer is started from here.
         self.bitrate_input.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
+            state.set_value(next.to_string(), window, cx);
+        });
+        self.settle_bitrate_later(next != applied, cx);
+    }
+
+    /// Restarts the settle timer, or only cancels it if nothing is `pending`.
+    fn settle_bitrate_later(&mut self, pending: bool, cx: &mut Context<Self>) {
+        self.bitrate_timer = pending.then(|| {
+            cx.spawn(async move |deck, cx| {
+                cx.background_executor().timer(SETTLE).await;
+                deck.update(cx, |deck, cx| deck.commit_bitrate(cx)).ok();
+            })
         });
     }
 
+    /// Applies the bitrate being edited, if there is one.
+    fn commit_bitrate(&mut self, cx: &mut Context<Self>) {
+        self.bitrate_timer = None;
+        if let Some(value) = self.bitrate_edit.settle() {
+            self.apply_patch(
+                SettingsPatch {
+                    bitrate_kbps: Some(value),
+                    ..Default::default()
+                },
+                cx,
+            );
+            // It could not be saved: do not leave the field claiming otherwise.
+            if self.snapshot.settings.bitrate_kbps != value {
+                self.revert_bitrate_text(cx);
+            }
+        }
+    }
+
     /// Reverts the bitrate field to the applied setting, used when blur leaves
-    /// rejected text behind. Goes through the stored window handle because
-    /// `set_value` needs a `&mut Window`; silently skips if it is gone.
+    /// rejected text behind or a change could not be saved. Goes through the
+    /// stored window handle because `set_value` needs a `&mut Window`; silently
+    /// skips if it is gone.
     pub fn revert_bitrate_text(&mut self, cx: &mut Context<Self>) {
         let handle = self.window_handle;
         let canonical = self.snapshot.settings.bitrate_kbps.to_string();

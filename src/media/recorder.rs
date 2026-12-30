@@ -222,6 +222,43 @@ impl Default for RecorderConfig {
     }
 }
 
+impl RecorderConfig {
+    /// Whether going from `self` to `next` takes an encoder restart, which
+    /// empties the replay buffer. The other fields apply to a running engine.
+    pub fn needs_restart(&self, next: &RecorderConfig) -> bool {
+        // No `..`: a new field has to be put on one side or the other.
+        let Self {
+            buffer_seconds: _,
+            target_fps,
+            width,
+            height,
+            bitrate_kbps,
+            codec,
+            rate_control,
+            gop_seconds,
+            quality_level,
+            monitor_index,
+            capture_system_audio,
+            capture_microphone,
+            game_volume: _,
+            mic_volume: _,
+            output_dir: _,
+            output_subfolder: _,
+        } = self;
+        *target_fps != next.target_fps
+            || *width != next.width
+            || *height != next.height
+            || *bitrate_kbps != next.bitrate_kbps
+            || *codec != next.codec
+            || *rate_control != next.rate_control
+            || *gop_seconds != next.gop_seconds
+            || *quality_level != next.quality_level
+            || *monitor_index != next.monitor_index
+            || *capture_system_audio != next.capture_system_audio
+            || *capture_microphone != next.capture_microphone
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineState {
@@ -3066,5 +3103,45 @@ mod tests {
         assert!(!join_by(stuck, Some(Instant::now() + Duration::from_millis(30))));
         drop(release);
         assert!(join_by(std::thread::spawn(|| {}), None));
+    }
+
+    #[test]
+    fn only_a_change_to_an_encoder_field_needs_a_restart() {
+        let base = RecorderConfig::default();
+        assert!(!base.needs_restart(&base.clone()));
+
+        let changed = |change: fn(&mut RecorderConfig)| {
+            let mut next = base.clone();
+            change(&mut next);
+            base.needs_restart(&next)
+        };
+
+        let encoder: [fn(&mut RecorderConfig); 11] = [
+            |c| c.target_fps = 120,
+            |c| c.width = 1280,
+            |c| c.height = 720,
+            |c| c.bitrate_kbps = 8_000,
+            |c| c.codec = Codec::Hevc,
+            |c| c.rate_control = RateControl::Vbr,
+            |c| c.gop_seconds = 2,
+            |c| c.quality_level = 90,
+            |c| c.monitor_index = 1,
+            |c| c.capture_system_audio = false,
+            |c| c.capture_microphone = true,
+        ];
+        for (i, change) in encoder.into_iter().enumerate() {
+            assert!(changed(change), "encoder field {i} must restart");
+        }
+
+        let live: [fn(&mut RecorderConfig); 5] = [
+            |c| c.buffer_seconds = 30,
+            |c| c.game_volume = 50,
+            |c| c.mic_volume = 50,
+            |c| c.output_dir = PathBuf::from("elsewhere"),
+            |c| c.output_subfolder = Some("cs2".into()),
+        ];
+        for (i, change) in live.into_iter().enumerate() {
+            assert!(!changed(change), "live field {i} must not restart");
+        }
     }
 }

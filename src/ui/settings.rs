@@ -857,10 +857,10 @@ impl Deck {
     /// cannot land on an exact kbps value.
     ///
     /// The frame is drawn here (a visible `palette.line` border) because the
-    /// stock input chrome is white-on-white under this theme. Commits live in
-    /// the deck's `InputEvent` subscription, which only persists values
-    /// [`parse_bitrate`] accepts — intermediate keystrokes ("1", "12", …) are
-    /// ignored, and blur reverts rejected text (see
+    /// stock input chrome is white-on-white under this theme. The deck applies
+    /// what was typed or stepped once it settles or the field loses focus (see
+    /// [`crate::ui::bitrate`]). Only values [`parse_bitrate`] accepts are
+    /// applied, and blur reverts rejected text (see
     /// [`Deck::revert_bitrate_text`]).
     fn bitrate_row(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -1142,7 +1142,7 @@ pub fn bitrate_input_state(
 /// must land in [`BITRATE_MIN`]..=[`BITRATE_MAX`].
 ///
 /// Returns `None` for intermediate keystrokes ("1", "12", ""), garbage and
-/// out-of-range values — the caller simply does not persist those.
+/// out-of-range values — the caller simply does not apply those.
 pub fn parse_bitrate(text: &str) -> Option<u32> {
     let compact: String = text
         .trim()
