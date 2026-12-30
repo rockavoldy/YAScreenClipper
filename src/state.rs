@@ -103,6 +103,15 @@ impl AppState {
     // Buffer lifecycle
     // -----------------------------------------------------------------------
 
+    /// Sets the privacy gate from the current foreground. Done before the
+    /// engine starts: the 2 s poll needs several seconds to notice the desktop,
+    /// and everything until then would be recorded.
+    fn prime_privacy_gate(&self) {
+        let enabled = self.settings.read().privacy_pause_when_unfocused;
+        self.engine
+            .set_privacy_gate(enabled && privacy_should_gate());
+    }
+
     /// Initialises DXGI Desktop Duplication + the hardware encoder and starts
     /// filling the in-memory ring buffer.
     ///
@@ -118,6 +127,11 @@ impl AppState {
             s.to_recorder_config()
         };
         std::fs::create_dir_all(&cfg.output_dir).map_err(|e| e.to_string())?;
+        // Closing the gate clears the ring, so leave an armed engine alone; the
+        // start below reports that case.
+        if !self.engine.is_running() {
+            self.prime_privacy_gate();
+        }
         self.engine.start(cfg).map_err(|e| e.to_string())?;
         Ok(self.engine.stats())
     }
@@ -141,6 +155,7 @@ impl AppState {
         std::fs::create_dir_all(&cfg.output_dir).map_err(|e| e.to_string())?;
 
         let _guard = self.restart_lock.lock();
+        self.prime_privacy_gate();
         if self.engine.is_running() {
             self.engine.stop();
         }
@@ -166,6 +181,10 @@ impl AppState {
 
     pub fn set_privacy_gate(&self, gate: bool) {
         self.engine.set_privacy_gate(gate);
+    }
+
+    pub fn is_privacy_gated(&self) -> bool {
+        self.engine.is_privacy_gated()
     }
 
     // -----------------------------------------------------------------------

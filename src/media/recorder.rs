@@ -317,9 +317,9 @@ struct SharedState {
     running: AtomicBool,
     stop_requested: AtomicBool,
     pub(super) force_device_reset: AtomicBool,
-    /// Set by the frontend when privacy mode is on and no game has focus: the
-    /// capture thread stops feeding the encoder, so the ring can never hold
-    /// desktop footage.
+    /// Lets the capture thread skip encoding while privacy mode has paused
+    /// capture. The guarantee that nothing is stored is the ring's own gate;
+    /// both change together in [`CaptureEngine::set_privacy_gate`].
     privacy_gate: AtomicBool,
     generation: Arc<AtomicU32>,
     dropped_frames: AtomicU64,
@@ -401,6 +401,15 @@ impl SharedState {
         self.qpc_origin.store(now, Ordering::Release);
         self.qpc_freq
             .store(if freq == 0 { 10_000_000 } else { freq }, Ordering::Release);
+    }
+
+    /// "Now" on the clock that stamps packets.
+    fn now_hns(&self) -> i64 {
+        win::QpcClock::from_shared(
+            self.qpc_origin.load(Ordering::Acquire),
+            self.qpc_freq.load(Ordering::Acquire),
+        )
+        .now_hns()
     }
 
     fn fail(&self, msg: impl Into<String>) {
@@ -518,6 +527,17 @@ impl CaptureEngine {
         }
     }
 
+    /// Makes `config` the engine's current one and sizes an empty ring for it.
+    fn install_config(&self, config: &RecorderConfig) {
+        *self.config.write() = config.clone();
+        let mut ring = self.shared.ring.lock();
+        // Audio and video must share one clock epoch from this point on. Done
+        // under the ring lock because the privacy gate compares packet stamps
+        // with this clock.
+        self.shared.reanchor_clock();
+        ring.reset(config.buffer_seconds, config.bitrate_kbps);
+    }
+
     /// Boots the whole pipeline. Returns as soon as the first key frame has
     /// landed in the ring buffer (or after 2 s, whichever comes first) so the
     /// UI can show "armed" without lying.
@@ -527,11 +547,7 @@ impl CaptureEngine {
         }
         std::fs::create_dir_all(&cfg.output_dir)?;
 
-        {
-            let mut ring = self.shared.ring.lock();
-            *ring = RollingRingBuffer::new(cfg.buffer_seconds, cfg.bitrate_kbps);
-        }
-        *self.config.write() = cfg.clone();
+        self.install_config(&cfg);
         *self.shared.last_error.write() = None;
         self.shared.stop_requested.store(false, Ordering::Release);
         self.shared.running.store(true, Ordering::Release);
@@ -541,8 +557,6 @@ impl CaptureEngine {
         self.shared.dropped_frames.store(0, Ordering::Relaxed);
         *self.shared.started_at.lock() = Some(Instant::now());
         self.shared.set_state(EngineState::Starting);
-        // Audio and video must share one clock epoch from this point on.
-        self.shared.reanchor_clock();
 
         // Audio first: WASAPI needs a couple of hundred ms to spin up its
         // endpoint, and starting it early keeps A/V aligned from frame zero.
@@ -653,17 +667,21 @@ impl CaptureEngine {
         self.config.write().output_subfolder = sub;
     }
 
-    /// Privacy mode: when `gate` turns on (no game focused), the ring history
-    /// is dropped and the capture thread stops feeding the encoder, so the
-    /// buffer can never hold desktop footage. Turning it off resumes capture
-    /// from a clean slate (next frame is forced to a key frame).
+    /// Privacy mode: when `gate` turns on, the ring history is dropped and
+    /// neither video nor audio is stored until it turns off again. Capture then
+    /// resumes from a clean slate (the next frame is forced to a key frame).
+    ///
+    /// Works on a stopped engine too: the gate survives a start, so setting it
+    /// first means nothing is ever stored.
     pub fn set_privacy_gate(&self, gate: bool) {
-        // Store the gate BEFORE clearing: once the capture thread sees it, it
-        // stops feeding the encoder, so nothing can be pushed after the clear.
+        let mut ring = self.shared.ring.lock();
+        ring.set_gated(gate, self.shared.now_hns());
+        // Still under the ring lock, so the flag and the ring cannot disagree.
         self.shared.privacy_gate.store(gate, Ordering::Release);
-        if gate {
-            self.shared.ring.lock().clear();
-        }
+    }
+
+    pub fn is_privacy_gated(&self) -> bool {
+        self.shared.privacy_gate.load(Ordering::Acquire)
     }
 
     /// Live mix balance (0-100 each). The audio thread picks the new gains up
@@ -2377,10 +2395,11 @@ float4 PSMain(VSOut i) : SV_Target {
                 }
 
                 if let Some(tex) = texture.as_ref() {
-                    // Privacy mode: no game is focused, so this frame is dropped
-                    // before the encoder — the ring can never hold desktop
-                    // footage. When the gate lifts, the next frame is forced to
-                    // a key frame so the buffer restarts cleanly.
+                    // Privacy mode: skip the encoder entirely. This only saves
+                    // work; the ring refuses packets on its own while gated,
+                    // including the one that was being encoded when the gate
+                    // closed. When it lifts, the next frame is forced to a key
+                    // frame so the buffer restarts cleanly.
                     if shared.privacy_gate.load(Ordering::Acquire) {
                         was_gated = true;
                     } else {
@@ -2585,4 +2604,33 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(buffer_seconds: u32) -> RecorderConfig {
+        RecorderConfig {
+            buffer_seconds,
+            ..RecorderConfig::default()
+        }
+    }
+
+    #[test]
+    fn the_privacy_gate_set_before_a_start_holds_through_it() {
+        let engine = CaptureEngine::new();
+        engine.set_privacy_gate(true);
+        engine.install_config(&config(60));
+        assert!(engine.stats().privacy_active);
+        engine.shared.ring.lock().push(EncodedPacket {
+            track: TrackKind::Audio,
+            data: Arc::from(vec![0u8; 16].into_boxed_slice()),
+            pts_hns: 0,
+            duration_hns: 1,
+            keyframe: true,
+            generation: 1,
+        });
+        assert_eq!(engine.stats().ring_bytes, 0);
+    }
 }

@@ -62,11 +62,11 @@ Field names, defaults and clamps must not change.
 
 Tasks:
 
-- [ ] Check the gate while holding the ring lock, for both audio and [video](../src/media/recorder.rs#L2648) pushes. This also stops a frame already being encoded from landing just after the ring is cleared.
-- [ ] Keep encoding audio while gated and discard the output. Audio timestamps come from a frame count, so skipping frames would put later audio out of sync.
-- [ ] Limit audio to the buffer window even when the ring holds no video.
-- [ ] If privacy mode is on, set the gate before the engine starts.
-- [ ] Until phase 3, change the [setting's description](../src/ui/settings.rs#L544) to say it pauses on the desktop and in YAScreenClipper. It currently promises that clips never contain the desktop, but browsers and chat apps are still recorded.
+- [x] Check the gate while holding the ring lock, for both audio and [video](../src/media/recorder.rs#L2648) pushes. This also stops a frame already being encoded from landing just after the ring is cleared.
+- [x] Keep encoding audio while gated and discard the output. Audio timestamps come from a frame count, so skipping frames would put later audio out of sync.
+- [x] Limit audio to the buffer window even when the ring holds no video.
+- [x] If privacy mode is on, set the gate before the engine starts.
+- [x] Until phase 3, change the [setting's description](../src/ui/settings.rs#L544) to say it pauses on the desktop and in YAScreenClipper. It currently promises that clips never contain the desktop, but browsers and chat apps are still recorded.
 
 **Done when** ring tests show nothing is stored while gated and audio-only growth is bounded. On Windows, a clip saved after the gate lifts must have audio and video in sync.
 

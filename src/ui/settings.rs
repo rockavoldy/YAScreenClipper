@@ -542,7 +542,7 @@ impl Deck {
             .child(self.toggle_row(
                 palette,
                 "Privacy mode",
-                "Stop recording whenever no game has focus, so clips never contain your desktop.",
+                "Pause while the desktop or YAScreenClipper has focus. Other apps are still recorded.",
                 settings.privacy_pause_when_unfocused,
                 cx,
                 |deck, value, cx| {

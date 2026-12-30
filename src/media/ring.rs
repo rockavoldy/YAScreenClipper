@@ -2,11 +2,27 @@
 //!
 //! Pure data structure: no Win32, no threads, no clock. The capture and audio
 //! threads push into it under one mutex, and the save path snapshots it.
+//!
+//! Two rules live here rather than in the threads because only the ring lock
+//! can make them hold:
+//!
+//! * **The privacy gate.** While gated, nothing is stored. A thread that checked
+//!   a flag before encoding could still push the finished frame just after the
+//!   ring was cleared.
+//! * **The byte cap follows the window.** Both are set by the same call, so a
+//!   longer buffer can never be cut short by the cap of a shorter one.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::recorder::HNS_PER_SECOND;
+
+/// Audio kept ahead of the first video packet so the muxer can align cleanly.
+const AUDIO_LEAD_IN_HNS: i64 = HNS_PER_SECOND / 5;
+
+/// How far audio may exceed the buffer window. Only matters when video is
+/// missing or stalled; otherwise the oldest video packet decides.
+const AUDIO_SLACK_HNS: i64 = HNS_PER_SECOND;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -46,6 +62,12 @@ pub struct RollingRingBuffer {
     window_hns: i64,
     hard_byte_cap: usize,
     bytes: usize,
+    /// Privacy gate: while set, every packet is discarded.
+    gated: bool,
+    /// Packets stamped earlier than this are discarded. Set when the gate
+    /// lifts, because the encoders can still hand over frames that were
+    /// captured before that.
+    accept_from_hns: i64,
 }
 
 impl RollingRingBuffer {
@@ -56,7 +78,17 @@ impl RollingRingBuffer {
             window_hns: window_seconds as i64 * HNS_PER_SECOND,
             hard_byte_cap: byte_cap(window_seconds, bitrate_kbps),
             bytes: 0,
+            gated: false,
+            accept_from_hns: i64::MIN,
         }
+    }
+
+    /// Empties and resizes the ring for a new engine run. The privacy gate
+    /// survives, so a restart can never open it.
+    pub fn reset(&mut self, window_seconds: u32, bitrate_kbps: u32) {
+        let gated = self.gated;
+        *self = Self::new(window_seconds, bitrate_kbps);
+        self.gated = gated;
     }
 
     /// Changes the length of a live ring. `bitrate_kbps` is what the running
@@ -67,7 +99,21 @@ impl RollingRingBuffer {
         self.prune();
     }
 
+    /// Closing the gate drops everything already held. Opening it accepts only
+    /// packets stamped from `now_hns` on.
+    pub fn set_gated(&mut self, gated: bool, now_hns: i64) {
+        if gated {
+            self.clear();
+        } else if self.gated {
+            self.accept_from_hns = now_hns;
+        }
+        self.gated = gated;
+    }
+
     pub fn push(&mut self, pkt: EncodedPacket) {
+        if self.gated || pkt.pts_hns < self.accept_from_hns {
+            return;
+        }
         self.bytes += pkt.heap_size();
         match pkt.track {
             TrackKind::Video => self.video.push_back(pkt),
@@ -111,13 +157,21 @@ impl RollingRingBuffer {
             }
         }
 
-        // Audio is independent of GOPs, just clip to the oldest surviving video
-        // timestamp minus 200 ms of lead-in so the muxer can align cleanly.
-        let audio_cutoff = self
+        // Audio is independent of GOPs: clip it to the oldest surviving video
+        // packet, minus a short lead-in. It is also limited to the window by
+        // its own clock, because with no video (or stalled video) there is
+        // nothing else to evict it.
+        let video_cutoff = self
             .video
             .front()
-            .map(|p| p.pts_hns - HNS_PER_SECOND / 5)
+            .map(|p| p.pts_hns - AUDIO_LEAD_IN_HNS)
             .unwrap_or(i64::MIN);
+        let window_cutoff = self
+            .audio
+            .back()
+            .map(|p| p.pts_hns - self.window_hns - AUDIO_SLACK_HNS)
+            .unwrap_or(i64::MIN);
+        let audio_cutoff = video_cutoff.max(window_cutoff);
         while let Some(front) = self.audio.front() {
             if front.pts_hns >= audio_cutoff {
                 break;
@@ -274,6 +328,14 @@ mod tests {
         }
     }
 
+    fn is_empty(ring: &RollingRingBuffer) -> bool {
+        ring.video.is_empty() && ring.audio.is_empty() && ring.bytes() == 0
+    }
+
+    fn audio_span_hns(ring: &RollingRingBuffer) -> i64 {
+        ring.audio.back().unwrap().pts_hns - ring.audio.front().unwrap().pts_hns
+    }
+
     #[test]
     fn eviction_drops_whole_gops() {
         let mut ring = RollingRingBuffer::new(5, KBPS);
@@ -338,6 +400,108 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_stored_while_gated() {
+        let mut ring = RollingRingBuffer::new(30, KBPS);
+        let mut feed = Feed::new();
+        feed.seconds(&mut ring, 5);
+
+        ring.set_gated(true, feed.now_hns());
+        assert!(is_empty(&ring), "closing the gate drops the history");
+
+        // The frame that was already being encoded lands right after.
+        let in_flight = feed.video_packet();
+        ring.push(in_flight);
+        feed.seconds(&mut ring, 60);
+        assert!(is_empty(&ring), "video and audio are both refused");
+    }
+
+    #[test]
+    fn frames_from_before_the_gate_lifted_are_refused() {
+        let mut ring = RollingRingBuffer::new(30, KBPS);
+        let mut feed = Feed::new();
+        ring.set_gated(true, 0);
+        // Still inside the encoders when the gate lifts.
+        let late_video = feed.video_packet();
+        let late_audio = feed.audio_packet();
+        feed.frame = FPS;
+        let lifted_at = feed.now_hns();
+        // The AAC frame that straddles the moment the gate lifts.
+        feed.audio_frame = lifted_at / AAC_HNS;
+        assert!(feed.audio_frame * AAC_HNS < lifted_at);
+
+        ring.set_gated(false, lifted_at);
+        ring.push(late_video);
+        ring.push(late_audio);
+        assert!(is_empty(&ring));
+
+        feed.seconds(&mut ring, 5);
+        let (video, audio) = ring.snapshot(None);
+        assert_eq!(video.len(), 5 * FPS as usize);
+        assert!(video.iter().chain(&audio).all(|p| p.pts_hns >= lifted_at));
+        // Both tracks resume together, so the clip stays in sync.
+        assert!((audio[0].pts_hns - video[0].pts_hns).abs() <= AAC_HNS);
+    }
+
+    #[test]
+    fn opening_an_open_gate_changes_nothing() {
+        let mut ring = RollingRingBuffer::new(30, KBPS);
+        let mut feed = Feed::new();
+        feed.seconds(&mut ring, 5);
+        let before = ring.bytes();
+        ring.set_gated(false, i64::MAX);
+        feed.seconds(&mut ring, 1);
+        assert!(ring.bytes() > before);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_gate_closed() {
+        let mut ring = RollingRingBuffer::new(30, KBPS);
+        ring.set_gated(true, 0);
+        ring.reset(60, KBPS);
+        Feed::new().seconds(&mut ring, 2);
+        assert!(is_empty(&ring));
+    }
+
+    #[test]
+    fn a_restart_forgets_the_old_clock() {
+        // Every run re-anchors the clock at zero, so a threshold from the
+        // previous run would refuse everything.
+        let mut ring = RollingRingBuffer::new(30, KBPS);
+        ring.set_gated(true, 0);
+        ring.set_gated(false, 3_600 * HNS_PER_SECOND);
+        ring.reset(30, KBPS);
+        Feed::new().seconds(&mut ring, 2);
+        assert_eq!(ring.video_frames(), 2 * FPS as usize);
+    }
+
+    #[test]
+    fn audio_without_video_is_limited_to_the_window() {
+        let mut ring = RollingRingBuffer::new(30, KBPS);
+        let mut feed = Feed::new();
+        let mut peak = 0;
+        // One hour of audio and not a single video frame.
+        for _ in 0..3_600 * 48_000 / 1024 {
+            let pkt = feed.audio_packet();
+            ring.push(pkt);
+            peak = peak.max(ring.bytes());
+        }
+        assert!(audio_span_hns(&ring) <= 30 * HNS_PER_SECOND + AUDIO_SLACK_HNS);
+        assert!(peak < 1024 * 1024, "grew to {peak} bytes");
+    }
+
+    #[test]
+    fn audio_is_limited_when_video_stalls() {
+        let mut ring = RollingRingBuffer::new(30, KBPS);
+        let mut feed = Feed::new();
+        feed.seconds(&mut ring, 10);
+        for _ in 0..600 * 48_000 / 1024 {
+            let pkt = feed.audio_packet();
+            ring.push(pkt);
+        }
+        assert!(audio_span_hns(&ring) <= 30 * HNS_PER_SECOND + AUDIO_SLACK_HNS);
+    }
+
+    #[test]
     fn a_longer_window_is_held_in_full_without_a_restart() {
         // (armed at, changed to). With the byte cap left at its old value these
         // held little more than a third of the new length.
@@ -355,5 +519,22 @@ mod tests {
                 "{armed} s -> {changed} s held only {span} s"
             );
         }
+    }
+
+    #[test]
+    fn a_shorter_window_applies_at_once() {
+        let mut ring = RollingRingBuffer::new(60, KBPS);
+        Feed::new().seconds(&mut ring, 60);
+        ring.set_window(15, KBPS);
+        assert!(ring.span_seconds() <= 15.1);
+    }
+
+    #[test]
+    fn the_byte_cap_still_bounds_an_overshooting_encoder() {
+        // Configured for 3 Mbps, fed 12 Mbps.
+        let mut ring = RollingRingBuffer::new(60, 3_000);
+        Feed::new().seconds(&mut ring, 60);
+        assert!(ring.bytes() <= byte_cap(60, 3_000));
+        assert!(ring.video.front().unwrap().keyframe);
     }
 }

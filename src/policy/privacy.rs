@@ -78,6 +78,15 @@ impl PrivacyGateHysteresis {
         self.applied = Some(gate);
     }
 
+    /// Reports the gate the engine actually holds. Arming, restarting and the
+    /// privacy switch set it directly; without this, a gate closed there would
+    /// never open again if the last value applied *here* was already "open".
+    pub fn sync(&mut self, engine_gated: bool) {
+        if engine_gated || self.applied.is_some() {
+            self.applied = Some(engine_gated);
+        }
+    }
+
     /// Whether the engine currently holds the paused gate (for badges).
     pub fn is_gated(&self) -> bool {
         self.applied == Some(true)
@@ -170,6 +179,29 @@ mod tests {
         // Never applied a gate (or even computed one) -> no engine call.
         assert_eq!(h.tick(false, false, 0), None);
         assert_eq!(h.tick(false, false, 10_000), None);
+    }
+
+    #[test]
+    fn a_gate_closed_by_arming_opens_again() {
+        let mut h = PrivacyGateHysteresis::new(5_000);
+        // A game has had focus for a while: "open" was applied.
+        h.tick(true, false, 0);
+        assert_eq!(h.tick(true, false, 5_000), Some(false));
+        h.commit(false);
+
+        // The user tabs to the deck, re-arms (which closes the gate) and is
+        // back in the game before the next poll.
+        h.sync(true);
+        assert_eq!(h.tick(true, false, 6_000), Some(false));
+    }
+
+    #[test]
+    fn syncing_an_open_gate_is_not_a_change() {
+        let mut h = PrivacyGateHysteresis::new(5_000);
+        for t in 0..10 {
+            h.sync(false);
+            assert_eq!(h.tick(false, true, t * 2_000), None);
+        }
     }
 
     #[test]

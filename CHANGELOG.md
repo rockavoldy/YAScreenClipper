@@ -133,6 +133,13 @@ IPC layer are gone.
   instead of resetting everything, and a normal launch no longer rewrites the
   file. Settings and clip metadata are saved through a temporary file, so a crash
   while saving can't damage them.
+- **Privacy mode covers audio and the first seconds after arming.** Microphone
+  and system audio used to stay in memory while capture was paused, and the pause
+  took about 6 seconds to start after launch. The gate is now set before the
+  engine starts and checked where packets are stored, for audio and video. Audio
+  no longer grows without limit when there is no video. The setting now describes
+  what it does: it pauses on the desktop and in YAScreenClipper, and other apps
+  are still recorded.
 - **A longer buffer takes effect while armed.** The memory limit stayed at the
   size of the old buffer, so going from 60 s to 300 s held only about 95 s.
 

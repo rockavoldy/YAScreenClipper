@@ -893,6 +893,9 @@ mod imp {
                     let fed = fed_frames;
                     fed_frames += 1;
 
+                    // Privacy mode does not stop this loop. Stamps come from a
+                    // frame count, so skipping frames would shift all later
+                    // audio; the gated ring discards the output instead.
                     let gen = generation.load(Ordering::Acquire);
                     let ring_ref = &ring;
                     // The MFT can emit zero payloads (priming) or more than one

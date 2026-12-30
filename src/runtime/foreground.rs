@@ -131,11 +131,12 @@ pub fn start(deck: WeakEntity<Deck>, state: std::sync::Arc<AppState>, cx: &mut g
                 .background_spawn(async move {
                     let exe = crate::state::get_foreground_game().map(|g| g.exe.to_ascii_lowercase());
                     let settings = state_bg.settings_snapshot();
-                    (exe, settings)
+                    (exe, settings, state_bg.is_privacy_gated())
                 })
                 .await;
 
-            let (exe, settings) = sample;
+            let (exe, settings, gated) = sample;
+            watcher.gate.sync(gated);
             let now_ms = started.elapsed().as_millis() as u64;
             let decision = watcher.observe(
                 exe,
@@ -192,10 +193,10 @@ pub fn start(deck: WeakEntity<Deck>, state: std::sync::Arc<AppState>, cx: &mut g
                     let (title, body) = if gate {
                         (
                             "Privacy mode paused",
-                            "No game is focused — nothing is being recorded right now.",
+                            "The desktop or YAScreenClipper is focused — nothing is being recorded.",
                         )
                     } else {
-                        ("Privacy mode resumed", "A game is focused — capture is live.")
+                        ("Privacy mode resumed", "Another window is focused — capture is live.")
                     };
                     deck.update(cx, |deck, cx| {
                         deck.status_info(title, body);
