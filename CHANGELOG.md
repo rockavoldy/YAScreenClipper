@@ -207,6 +207,10 @@ IPC layer are gone.
   thread could wait for a signal it had already received. Recording then stopped,
   and so did disarming. It now waits two frames at most, and a frame that isn't
   taken in that time counts as dropped.
+- **Two frames can't mix in the recording.** The encoder could still be reading a
+  frame while the next one was written over it. A frame now stays untouched until
+  the encoder has released it. A still screen is no longer converted again for every
+  frame, which leaves more of the GPU to the game.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 

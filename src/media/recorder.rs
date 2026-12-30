@@ -908,7 +908,7 @@ mod win {
     use super::*;
     use std::mem::ManuallyDrop;
     use windows::core::{Interface, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{HANDLE, HMODULE, TRUE};
+    use windows::Win32::Foundation::{E_NOTIMPL, HANDLE, HMODULE, TRUE};
     use windows::Win32::Graphics::Direct3D::{
         D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -1137,14 +1137,139 @@ mod win {
         }
     }
 
+    // ------------------------------------------------- what the encoder reads
+    /// The most NV12 textures one converter makes. Most encoders hold one or two
+    /// frames; one that holds this many has fallen behind, and more textures
+    /// would only add delay.
+    const MAX_PICTURES: usize = 8;
+
+    /// A converted frame.
+    ///
+    /// Encoders go on reading a texture after `ProcessInput` has returned, so it
+    /// must not be written to again before they have released every sample made
+    /// from it.
+    pub(super) struct Picture {
+        texture: ID3D11Texture2D,
+        view: ID3D11VideoProcessorOutputView,
+        /// Samples the encoder still holds.
+        in_use: Arc<AtomicU32>,
+    }
+
+    impl Picture {
+        fn new(
+            device: &ID3D11Device,
+            vdevice: &ID3D11VideoDevice,
+            enumerator: &ID3D11VideoProcessorEnumerator,
+            width: u32,
+            height: u32,
+        ) -> RResult<Self> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            let mut view: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+                    .map_err(hr)?;
+                let texture =
+                    texture.ok_or_else(|| RecorderError::Other("no nv12 texture".into()))?;
+                vdevice
+                    .CreateVideoProcessorOutputView(
+                        &texture,
+                        enumerator,
+                        &view_desc,
+                        Some(&mut view),
+                    )
+                    .map_err(hr)?;
+                Ok(Self {
+                    texture,
+                    view: view.ok_or_else(|| RecorderError::Other("no vp output view".into()))?,
+                    in_use: Arc::new(AtomicU32::new(0)),
+                })
+            }
+        }
+
+        fn is_free(&self) -> bool {
+            self.in_use.load(Ordering::Acquire) == 0
+        }
+
+        /// A sample that keeps this picture from being overwritten for as long
+        /// as anyone holds it.
+        fn sample(&self) -> RResult<IMFSample> {
+            let sample = tracked_sample(&self.in_use)?;
+            unsafe {
+                let buffer =
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.texture, 0, false)
+                        .map_err(hr)?;
+                // 2D buffers report their length lazily; the MFT needs it set.
+                if let Ok(b2d) = buffer.cast::<IMF2DBuffer>() {
+                    if let Ok(len) = b2d.GetContiguousLength() {
+                        let _ = buffer.SetCurrentLength(len);
+                    }
+                }
+                sample.AddBuffer(&buffer).map_err(hr)?;
+                Ok(sample)
+            }
+        }
+    }
+
+    /// An empty sample that counts in `in_use` until its last reference is gone.
+    pub(super) fn tracked_sample(in_use: &Arc<AtomicU32>) -> RResult<IMFSample> {
+        unsafe {
+            let sample = MFCreateTrackedSample().map_err(hr)?;
+            in_use.fetch_add(1, Ordering::AcqRel);
+            let released: IMFAsyncCallback = SampleReleased(Arc::clone(in_use)).into();
+            if let Err(e) = sample.SetAllocator(&released, None::<&windows::core::IUnknown>) {
+                in_use.fetch_sub(1, Ordering::AcqRel);
+                return Err(hr(e));
+            }
+            sample.cast().map_err(hr)
+        }
+    }
+
+    /// Media Foundation calls this once the last reference to a tracked sample
+    /// is gone, on whichever thread that happens.
+    #[windows::core::implement(IMFAsyncCallback)]
+    struct SampleReleased(Arc<AtomicU32>);
+
+    impl IMFAsyncCallback_Impl for SampleReleased_Impl {
+        fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Invoke(&self, _result: Option<&IMFAsyncResult>) -> windows::core::Result<()> {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
     // --------------------------------------------- BGRA ➜ NV12 on the GPU
     pub(super) struct ColorConverter {
+        device: ID3D11Device,
         vdevice: ID3D11VideoDevice,
         vcontext: ID3D11VideoContext,
         processor: ID3D11VideoProcessor,
         enumerator: ID3D11VideoProcessorEnumerator,
-        pub nv12: ID3D11Texture2D,
-        out_view: ID3D11VideoProcessorOutputView,
+        /// Made as the encoder needs them, up to [`MAX_PICTURES`].
+        pictures: Vec<Picture>,
+        /// The one converted last.
+        latest: Option<usize>,
         /// Set when the surface format cannot be read by the processor and has
         /// to be copied to BGRA8 first.
         pre: Option<FloatToBgra>,
@@ -1235,44 +1360,17 @@ mod win {
                     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 );
 
-                let nv12_desc = D3D11_TEXTURE2D_DESC {
-                    Width: dst_w,
-                    Height: dst_h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut nv12: Option<ID3D11Texture2D> = None;
-                device
-                    .CreateTexture2D(&nv12_desc, None, Some(&mut nv12))
-                    .map_err(hr)?;
-                let nv12 = nv12.ok_or_else(|| RecorderError::Other("no nv12 texture".into()))?;
-
-                let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                    },
-                };
-                let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-                vdevice
-                    .CreateVideoProcessorOutputView(&nv12, &enumerator, &ovd, Some(&mut out_view))
-                    .map_err(hr)?;
-                let out_view =
-                    out_view.ok_or_else(|| RecorderError::Other("no vp output view".into()))?;
+                // Made here so that a GPU that cannot do it fails right away.
+                let first = Picture::new(device, &vdevice, &enumerator, dst_w, dst_h)?;
 
                 Ok(Self {
+                    device: device.clone(),
                     vdevice,
                     vcontext,
                     processor,
                     enumerator,
-                    nv12,
-                    out_view,
+                    pictures: vec![first],
+                    latest: None,
                     pre,
                     src_w,
                     src_h,
@@ -1292,8 +1390,44 @@ mod win {
                 && same_surface_format(d.Format, self.src_format)
         }
 
+        /// Whether there is a texture to convert into. If not, the encoder is
+        /// still reading all of them.
+        pub fn can_convert(&self) -> bool {
+            self.pictures.len() < MAX_PICTURES || self.pictures.iter().any(Picture::is_free)
+        }
+
+        /// The last converted picture. Submitting it again is fine: the encoder
+        /// only reads it.
+        pub fn latest(&self) -> Option<&Picture> {
+            self.pictures.get(self.latest?)
+        }
+
+        /// Makes [`Self::latest`] wait for the next conversion.
+        pub fn forget_latest(&mut self) {
+            self.latest = None;
+        }
+
+        fn free_picture(&mut self) -> RResult<usize> {
+            if let Some(free) = self.pictures.iter().position(Picture::is_free) {
+                return Ok(free);
+            }
+            self.pictures.push(Picture::new(
+                &self.device,
+                &self.vdevice,
+                &self.enumerator,
+                self.dst_w,
+                self.dst_h,
+            )?);
+            log::debug!(
+                "[yascreenclipper] the encoder holds several frames; using {} textures",
+                self.pictures.len()
+            );
+            Ok(self.pictures.len() - 1)
+        }
+
         /// One `VideoProcessorBlt` = colour convert + scale + (optional) crop.
-        pub fn convert(&self, src: &ID3D11Texture2D) -> RResult<()> {
+        /// The result is [`Self::latest`]. Check [`Self::can_convert`] first.
+        pub fn convert(&mut self, src: &ID3D11Texture2D) -> RResult<()> {
             unsafe {
                 let mut src_desc = D3D11_TEXTURE2D_DESC::default();
                 src.GetDesc(&mut src_desc);
@@ -1314,6 +1448,8 @@ mod win {
                         src_desc.Format
                     )));
                 }
+
+                let target = self.free_picture()?;
 
                 let input: &ID3D11Texture2D = match &self.pre {
                     Some(pre) => {
@@ -1350,9 +1486,12 @@ mod win {
                     ..Default::default()
                 }];
 
-                let converted =
-                    self.vcontext
-                        .VideoProcessorBlt(&self.processor, &self.out_view, 0, &streams);
+                let converted = self.vcontext.VideoProcessorBlt(
+                    &self.processor,
+                    &self.pictures[target].view,
+                    0,
+                    &streams,
+                );
                 // The struct does not release the view by itself, and a view
                 // left behind keeps its texture alive.
                 ManuallyDrop::drop(&mut streams[0].pInputSurface);
@@ -1368,7 +1507,9 @@ mod win {
                         self.dst_w,
                         self.dst_h
                     ))
-                })
+                })?;
+                self.latest = Some(target);
+                Ok(())
             }
         }
     }
@@ -1881,15 +2022,15 @@ float4 PSMain(VSOut i) : SV_Target {
             }
         }
 
-        /// Offers one NV12 texture to the encoder and returns whether it took it.
-        /// If it isn't ready, waits up to `patience` for it. Packets that are
+        /// Offers one picture to the encoder and returns whether it took it. If
+        /// it isn't ready, waits up to `patience` for it. Packets that are
         /// finished in the meantime go to `sink`.
         ///
         /// `force_key` is used right after a device reset so the new generation
         /// always begins with an IDR.
         pub fn submit(
             &mut self,
-            texture: &ID3D11Texture2D,
+            picture: &Picture,
             pts_hns: i64,
             duration_hns: i64,
             force_key: bool,
@@ -1899,24 +2040,8 @@ float4 PSMain(VSOut i) : SV_Target {
             if !self.wait_until_ready(patience, sink)? {
                 return Ok(false);
             }
+            let sample = picture.sample()?;
             unsafe {
-                let buffer = MFCreateDXGISurfaceBuffer(
-                    &ID3D11Texture2D::IID,
-                    texture,
-                    0,
-                    false,
-                )
-                .map_err(hr)?;
-
-                // 2D buffers report their length lazily; the MFT needs it set.
-                if let Ok(b2d) = buffer.cast::<IMF2DBuffer>() {
-                    if let Ok(len) = b2d.GetContiguousLength() {
-                        let _ = buffer.SetCurrentLength(len);
-                    }
-                }
-
-                let sample = MFCreateSample().map_err(hr)?;
-                sample.AddBuffer(&buffer).map_err(hr)?;
                 sample.SetSampleTime(pts_hns).map_err(hr)?;
                 sample.SetSampleDuration(duration_hns).map_err(hr)?;
                 if force_key {
@@ -2423,8 +2548,6 @@ float4 PSMain(VSOut i) : SV_Target {
 
             let mut next_deadline = Instant::now();
             let mut force_key = true;
-            let mut was_gated = false;
-            let mut last_texture: Option<ID3D11Texture2D> = None;
             let ring = Arc::clone(&shared.ring);
             let mut store = |payload: Vec<u8>, pts_hns, duration_hns, keyframe| {
                 ring.lock().push(EncodedPacket {
@@ -2437,7 +2560,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 });
             };
 
-            // The current picture is not in the recording yet.
+            // The latest picture is not in the recording yet.
             let mut unrecorded = false;
 
             // ---------------------------- steady-state capture ------------
@@ -2492,6 +2615,17 @@ float4 PSMain(VSOut i) : SV_Target {
                     }
                 }
 
+                if converter.as_ref().is_some_and(|c| !c.can_convert()) {
+                    // The encoder has fallen behind. Windows keeps collecting
+                    // changes until we ask for them, so what is on screen now is
+                    // late, not lost.
+                    shared.frames.lock().dropped();
+                    if let Err(e) = encoder.drain(&mut store) {
+                        log::warn!("[yascreenclipper] encoder drain failed: {e}");
+                    }
+                    continue;
+                }
+
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
 
@@ -2500,34 +2634,21 @@ float4 PSMain(VSOut i) : SV_Target {
                         .AcquireNextFrame(0, &mut frame_info, &mut resource)
                 };
 
-                let mut texture: Option<ID3D11Texture2D> = None;
+                // Only valid until `ReleaseFrame`.
+                let mut surface: Option<ID3D11Texture2D> = None;
                 match acquire {
-                    Ok(()) => {
-                        // `AccumulatedFrames == 0` means nothing was presented
-                        // since the last acquire. The very first frame after
-                        // arming looks like that and carries an empty surface in
-                        // a different format, so it must never reach the
-                        // converter.
-                        if frame_info.AccumulatedFrames == 0 || resource.is_none() {
-                            texture = last_texture.clone();
-                        } else if let Some(res) = resource.as_ref() {
-                            match res.cast::<ID3D11Texture2D>() {
-                                Ok(t) => {
-                                    last_texture = Some(t.clone());
-                                    unrecorded = true;
-                                    texture = Some(t);
-                                }
-                                Err(e) => {
-                                    log::warn!("[yascreenclipper] frame cast failed: {e}");
-                                }
-                            }
-                        }
-                    }
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        // Nothing changed on screen. Re-encode the previous
-                        // surface so the timeline stays constant-frame-rate.
-                        texture = last_texture.clone();
-                    }
+                    // `AccumulatedFrames == 0` means nothing was presented since
+                    // the last acquire. The very first frame after arming looks
+                    // like that and carries an empty surface in a different
+                    // format, so it must never reach the converter.
+                    Ok(()) if frame_info.AccumulatedFrames == 0 => {}
+                    Ok(()) => match resource.as_ref().map(|r| r.cast::<ID3D11Texture2D>()) {
+                        Some(Ok(t)) => surface = Some(t),
+                        Some(Err(e)) => log::warn!("[yascreenclipper] frame cast failed: {e}"),
+                        None => {}
+                    },
+                    // Nothing changed on screen.
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
                     Err(e) if is_device_lost(&e) => {
                         log::warn!("[yascreenclipper] device lost during acquire: {e}");
                         let _ = unsafe { gfx.duplication.ReleaseFrame() };
@@ -2550,22 +2671,26 @@ float4 PSMain(VSOut i) : SV_Target {
                     }
                 }
 
-                if let Some(tex) = texture.as_ref() {
-                    // Privacy mode: skip the encoder entirely. This only saves
-                    // work; the ring refuses packets on its own while gated,
-                    // including the one that was being encoded when the gate
-                    // closed. When it lifts, the next frame is forced to a key
-                    // frame so the buffer restarts cleanly.
-                    if shared.privacy_gate.load(Ordering::Acquire) {
-                        was_gated = true;
-                        shared.frames.lock().paused();
-                    } else {
+                // Privacy mode: skip the encoder entirely. This only saves work;
+                // the ring refuses packets on its own while gated, including the
+                // one that was being encoded when the gate closed. When it lifts,
+                // the next frame is forced to a key frame so the buffer restarts
+                // cleanly, and has to be a new one: the last picture is from
+                // before the pause.
+                if shared.privacy_gate.load(Ordering::Acquire) {
+                    force_key = true;
+                    if let Some(converter) = converter.as_mut() {
+                        converter.forget_latest();
+                    }
+                    shared.frames.lock().paused();
+                } else {
+                    if let Some(surface) = surface.as_ref() {
                         // Build the converter from the surface we actually got,
-                        // and rebuild it (cheaply) if the desktop switches
-                        // format underneath us.
-                        if !converter.as_ref().is_some_and(|c| c.accepts(tex)) {
+                        // and rebuild it (cheaply) if the desktop switches format
+                        // underneath us.
+                        if !converter.as_ref().is_some_and(|c| c.accepts(surface)) {
                             let mut desc = D3D11_TEXTURE2D_DESC::default();
-                            unsafe { tex.GetDesc(&mut desc) };
+                            unsafe { surface.GetDesc(&mut desc) };
                             match ColorConverter::new(
                                 &gfx.device,
                                 &gfx.context,
@@ -2588,8 +2713,8 @@ float4 PSMain(VSOut i) : SV_Target {
                         }
 
                         let convert_start = Instant::now();
-                        let conv = converter.as_ref().expect("converter built above");
-                        if let Err(e) = conv.convert(tex) {
+                        let conv = converter.as_mut().expect("converter built above");
+                        if let Err(e) = conv.convert(surface) {
                             log::warn!("[yascreenclipper] color convert failed: {e}");
                             shared.frames.lock().dropped();
 
@@ -2609,15 +2734,17 @@ float4 PSMain(VSOut i) : SV_Target {
                         // the rebuild backoff.
                         backoff_ms = 40;
                         shared.frames.lock().converted(convert_start.elapsed());
-                        if was_gated {
-                            force_key = true;
-                            was_gated = false;
-                        }
+                        unrecorded = true;
+                    }
+
+                    // If nothing changed, this is the same picture as last time,
+                    // so that the timeline stays constant-frame-rate. Before the
+                    // first change there is none.
+                    if let Some(picture) = converter.as_ref().and_then(ColorConverter::latest) {
                         let pts = clock.now_hns();
                         let encode_start = Instant::now();
-
                         let accepted = encoder.submit(
-                            &conv.nv12,
+                            picture,
                             pts,
                             frame_hns,
                             force_key,
@@ -2638,11 +2765,9 @@ float4 PSMain(VSOut i) : SV_Target {
                                 shared.frames.lock().dropped();
                             }
                         }
-
                         if let Err(e) = encoder.drain(&mut store) {
                             log::warn!("[yascreenclipper] encoder drain failed: {e}");
                         }
-
                         shared.frames.lock().encoded(encode_start.elapsed());
                     }
                 }
@@ -2870,6 +2995,36 @@ mod tests {
             generation: 1,
         });
         assert_eq!(engine.stats().ring_bytes, 0);
+    }
+
+    /// The capture loop overwrites a texture once this count is back to zero.
+    #[test]
+    fn a_sample_counts_as_in_use_until_everyone_has_released_it() {
+        use windows::core::w;
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        if unsafe { LoadLibraryW(w!("mfplat.dll")) }.is_err() {
+            eprintln!("skipped: this Windows has no Media Foundation");
+            return;
+        }
+        let _session = win::MfSession::new().unwrap();
+        let in_use = Arc::new(AtomicU32::new(0));
+        let ours = win::tracked_sample(&in_use).unwrap();
+        let encoders = ours.clone();
+        let repeated = win::tracked_sample(&in_use).unwrap();
+        assert_eq!(in_use.load(Ordering::Acquire), 2);
+
+        drop(ours);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(in_use.load(Ordering::Acquire), 2, "the encoder still holds it");
+
+        drop(encoders);
+        drop(repeated);
+        // Media Foundation may call back from another thread.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while in_use.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "never released");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
