@@ -617,7 +617,7 @@ impl Deck {
                             .secondary()
                             .compact()
                             .label(retention_label(settings.auto_cleanup_days))
-                            .tooltip("Delete clips older than this at launch")
+                            .tooltip("Delete older clips at launch. Favourites and renamed clips are kept.")
                             .on_click(cx.listener(|deck, _ev, _window, cx| {
                                 let next = next_retention(deck.settings.auto_cleanup_days);
                                 deck.apply_patch(

@@ -122,6 +122,11 @@ IPC layer are gone.
   VBR / CQ, a 1/2/5-second GOP, and a CQ target (70/80/90/95), persisted as
   `rateControl`, `gopSeconds` and `qualityLevel` with backward-compatible
   defaults.
+- **Automatic clean-up only deletes clips the app made.** "Delete older clips at
+  launch" used to remove every old mp4, mkv and mov up to two folders below the
+  output folder, including personal videos and favourites. It now needs the
+  generated `YAScreenClipper_<date>_<time>.mp4` name and skips favourites.
+  Renamed clips are kept. If `clip_meta.json` can't be read, nothing is deleted.
 - **A damaged `settings.json` is no longer wiped.** The original is kept as
   `settings.json.bad` and the status line says so. A file that exists but can't
   be read is never written to, a missing key falls back to its own default

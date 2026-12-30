@@ -295,18 +295,30 @@ impl AppState {
     }
 
     /// Deletes clips older than `days`. Blocking.
+    ///
+    /// The output folder can hold the user's own videos, so only files the app
+    /// named itself qualify, and favourites never do.
     pub fn cleanup_old_clips(&self, days: u32) -> Result<u32, String> {
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(days.max(1) as i64);
+        self.delete_clips_before(cutoff.timestamp_millis())
+    }
+
+    fn delete_clips_before(&self, cutoff_unix_ms: i64) -> Result<u32, String> {
+        // Unknown favourites mean nothing is safe to delete.
+        let favorites = self.clip_meta.lock().favorite_file_names()?;
         let dir = self.output_dir();
-        let days = days.max(1);
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(days as i64);
-        let clips = library::scan_directory(&dir, false).map_err(|e| e.to_string())?;
+        if !dir.exists() {
+            return Ok(0);
+        }
+        let old = library::generated_clips_before(&dir, cutoff_unix_ms)
+            .map_err(|e| e.to_string())?;
         let mut deleted = 0u32;
-        for c in &clips {
-            let created = chrono::DateTime::from_timestamp_millis(c.created_unix_ms);
-            if let Some(created) = created {
-                if created < cutoff && library::delete_clip(Path::new(&c.path)).is_ok() {
-                    deleted += 1;
-                }
+        for path in old {
+            let is_favorite = path
+                .file_name()
+                .is_some_and(|name| favorites.contains(&name.to_string_lossy().to_lowercase()));
+            if !is_favorite && library::delete_clip(&path).is_ok() {
+                deleted += 1;
             }
         }
         Ok(deleted)
@@ -1319,5 +1331,55 @@ mod tests {
         let state = open_in(&dir);
         assert_eq!(std::fs::read(&path).unwrap(), marked);
         assert_eq!(state.settings_problem, None);
+    }
+
+    // ------------------------------------------------------- retention
+
+    const OLD_CLIP: &str = "YAScreenClipper_2020-01-02_03-04-05.mp4";
+    const OLD_FAVORITE: &str = "YAScreenClipper_2020-01-02_03-04-06.mp4";
+
+    /// Every file made here is "older" than this.
+    fn tomorrow() -> i64 {
+        (chrono::Utc::now() + chrono::Duration::days(1)).timestamp_millis()
+    }
+
+    #[test]
+    fn retention_only_deletes_generated_clips_that_are_not_favourites() {
+        let (state, dir) = temp_state("retention");
+        let game = dir.join("clips").join("cs2");
+        std::fs::create_dir_all(&game).unwrap();
+        let file = |name: &str| {
+            let path = game.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            path
+        };
+        let personal = file("holiday.mp4");
+        let renamed = file("ace on mirage.mp4");
+        let favorite = file(OLD_FAVORITE);
+        let clip = file(OLD_CLIP);
+        state
+            .set_clip_favorite(&favorite.to_string_lossy(), true)
+            .unwrap();
+
+        // Too new to touch.
+        assert_eq!(state.cleanup_old_clips(7), Ok(0));
+        assert!(clip.exists());
+
+        assert_eq!(state.delete_clips_before(tomorrow()), Ok(1));
+        assert!(!clip.exists());
+        for kept in [personal, renamed, favorite] {
+            assert!(kept.exists(), "{} must survive", kept.display());
+        }
+    }
+
+    #[test]
+    fn retention_deletes_nothing_when_favourites_are_unknown() {
+        let (_, dir) = temp_state("retention-unknown");
+        std::fs::write(dir.join("clip_meta.json"), b"{\"entries\":").unwrap();
+        let clip = dir.join("clips").join(OLD_CLIP);
+        std::fs::write(&clip, b"x").unwrap();
+        let state = open_in(&dir);
+        assert!(state.delete_clips_before(tomorrow()).is_err());
+        assert!(clip.exists());
     }
 }

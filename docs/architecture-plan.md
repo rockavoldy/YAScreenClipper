@@ -33,8 +33,8 @@ Finish phase 4 before restoring the HUD or trimmer. Both would add more writers 
 
 [cleanup_old_clips](../src/state.rs#L272) permanently deletes every old mp4, mkv and mov up to two folders below the output folder, and ignores favourites. It is off by default.
 
-- [ ] Only delete files whose name matches the generated `YAScreenClipper_<date>_<time>.mp4` pattern.
-- [ ] Skip clips marked as favourites in `clip_meta.json`.
+- [x] Only delete files whose name matches the generated `YAScreenClipper_<date>_<time>.mp4` pattern.
+- [x] Skip clips marked as favourites in `clip_meta.json`.
 
 Renamed clips and old `ClipFlow_*` clips are then kept forever, which is the safer mistake.
 

@@ -86,7 +86,10 @@ fn scan_directory_impl(
     Ok(clips)
 }
 
-/// Recursive scan (max depth 2: per-game folders). `game` is derived from the
+/// How many folders below the output folder clips are looked for.
+const MAX_SCAN_DEPTH: u32 = 2;
+
+/// Recursive scan (per-game folders). `game` is derived from the
 /// folder name relative to the output root, so clips saved by the per-game
 /// organisation keep their tag across restarts without any sidecar files.
 fn scan_into(
@@ -104,7 +107,7 @@ fn scan_into(
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else { continue };
         if file_type.is_dir() {
-            if depth < 2 {
+            if depth < MAX_SCAN_DEPTH {
                 scan_into(root, &path, depth + 1, with_thumbnails, out, cache, seen, dirty)?;
             }
             continue;
@@ -122,13 +125,7 @@ fn scan_into(
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let created_unix_ms = meta
-            .created()
-            .or_else(|_| meta.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let created_unix_ms = created_ms(&meta).unwrap_or(0);
 
         let file_name = path
             .file_name()
@@ -191,6 +188,56 @@ fn scan_into(
         });
     }
     Ok(())
+}
+
+const CLIP_NAME_PREFIX: &str = "YAScreenClipper_";
+const CLIP_NAME_TIME: &str = "%Y-%m-%d_%H-%M-%S";
+
+/// The file name a clip saved at `at` gets.
+pub fn clip_file_name(at: chrono::NaiveDateTime) -> String {
+    format!("{CLIP_NAME_PREFIX}{}.mp4", at.format(CLIP_NAME_TIME))
+}
+
+/// Whether the app itself chose this name. Retention only deletes files that
+/// pass, so everything else in the output folder is safe from it, including
+/// clips the user renamed.
+pub fn is_generated_clip_name(name: &str) -> bool {
+    name.strip_prefix(CLIP_NAME_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".mp4"))
+        .and_then(|time| chrono::NaiveDateTime::parse_from_str(time, CLIP_NAME_TIME).ok())
+        // The parser also accepts unpadded numbers; the app never writes them.
+        .is_some_and(|at| clip_file_name(at) == name)
+}
+
+/// Clips the app created before `cutoff_unix_ms`, in `dir` and its per-game
+/// folders. Looks at names and timestamps only, so no video file is opened.
+pub fn generated_clips_before(dir: &Path, cutoff_unix_ms: i64) -> RResult<Vec<PathBuf>> {
+    fn walk(dir: &Path, depth: u32, cutoff: i64, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_dir() {
+                if depth < MAX_SCAN_DEPTH {
+                    // An unreadable subfolder only hides its own clips.
+                    let _ = walk(&entry.path(), depth + 1, cutoff, out);
+                }
+                continue;
+            }
+            if !file_type.is_file()
+                || !is_generated_clip_name(&entry.file_name().to_string_lossy())
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            // Unknown age: keep it.
+            if created_ms(&meta).is_some_and(|created| created < cutoff) {
+                out.push(entry.path());
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, 0, cutoff_unix_ms, &mut out)?;
+    Ok(out)
 }
 
 pub fn delete_clip(path: &Path) -> RResult<()> {
@@ -270,6 +317,15 @@ impl ProbeCache {
         // Best effort: without a cache the next scan just probes again.
         let _ = crate::atomic_file::write(path, json.as_bytes());
     }
+}
+
+/// Creation time in ms, falling back to the modified time.
+fn created_ms(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.created()
+        .or_else(|_| meta.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
 }
 
 /// Modified-time in ms, or 0 when the FS cannot report it (forces a re-probe,
@@ -735,7 +791,10 @@ pub fn trim_stream_copy(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{scan_directory_impl, suggested_trim_path, ProbeCache};
+    use super::{
+        clip_file_name, is_generated_clip_name, scan_directory_impl, suggested_trim_path,
+        ProbeCache,
+    };
 
     /// Unique temp dir per test process so parallel runs never collide.
     fn temp_dir(tag: &str) -> PathBuf {
@@ -745,6 +804,25 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_names_the_app_generates_are_recognised() {
+        let now = chrono::Local::now().naive_local();
+        assert!(is_generated_clip_name(&clip_file_name(now)));
+        assert!(is_generated_clip_name("YAScreenClipper_2026-12-30_09-05-07.mp4"));
+        for other in [
+            "holiday.mp4",
+            "ClipFlow_2025-01-02_03-04-05.mp4",
+            "YAScreenClipper_best round.mp4",
+            "YAScreenClipper_2026-12-30_09-05-07_trim.mp4",
+            "YAScreenClipper_2026-12-30_09-05-07.mkv",
+            "YAScreenClipper_2026-13-30_09-05-07.mp4",
+            "YAScreenClipper_2026-12-3_9-5-7.mp4",
+            "my YAScreenClipper_2026-12-30_09-05-07.mp4",
+        ] {
+            assert!(!is_generated_clip_name(other), "{other}");
+        }
     }
 
     #[test]

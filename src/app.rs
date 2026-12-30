@@ -300,10 +300,10 @@ fn launch_tasks(state: Arc<AppState>, deck: WeakEntity<Deck>, cx: &mut App) {
             let deleted = cx
                 .background_spawn(async move { state_bg.cleanup_old_clips(days) })
                 .await;
-            if let Ok(n) = deleted {
-                if n > 0 {
-                    log::info!("[yascreenclipper] pruned {n} clips older than {days} days");
-                }
+            match deleted {
+                Ok(0) => {}
+                Ok(n) => log::info!("[yascreenclipper] pruned {n} clips older than {days} days"),
+                Err(e) => log::warn!("[yascreenclipper] old clips were not pruned: {e}"),
             }
             let _ = cx;
         })

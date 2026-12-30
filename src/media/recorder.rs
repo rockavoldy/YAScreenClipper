@@ -700,10 +700,8 @@ impl CaptureEngine {
         let prev_state = *self.shared.state.read();
         self.shared.set_state(EngineState::Flushing);
 
-        let file_name = format!(
-            "YAScreenClipper_{}.mp4",
-            chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
-        );
+        let file_name =
+            crate::media::library::clip_file_name(chrono::Local::now().naive_local());
         let out_dir = match &cfg.output_subfolder {
             Some(sub) => cfg.output_dir.join(sub),
             None => cfg.output_dir.clone(),
