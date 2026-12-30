@@ -19,12 +19,13 @@ use std::time::Duration;
 
 use gpui_kit::{AppContext as _, WeakEntity};
 
+use crate::controller::Controller;
 use crate::foreground::ForegroundApp;
 use crate::policy::game::{classify, AppKind};
 use crate::policy::privacy::{PrivacyGateHysteresis, DEFAULT_WINDOW_MS};
+use crate::runtime::driver::dispatch_weak;
 use crate::settings::Settings;
-use crate::state::{AppState, SaveTrigger};
-use crate::ui::deck::Deck;
+use crate::state::AppState;
 
 /// How often the foreground is sampled.
 pub const POLL: Duration = Duration::from_millis(2_000);
@@ -32,8 +33,6 @@ pub const POLL: Duration = Duration::from_millis(2_000);
 pub const FOCUS_MIN_MS: u64 = 10_000;
 /// Minimum gap between two auto-saves.
 pub const AUTOSAVE_COOLDOWN_MS: u64 = 60_000;
-/// Auto-saves flush this much of the ring.
-pub const AUTOSAVE_SECONDS: f32 = 30.0;
 
 /// How long a failed foreground query may last before the game counts as gone.
 /// Windows often reports no window at all while a fullscreen game closes, which
@@ -149,7 +148,11 @@ pub struct Decision {
 
 /// Starts the poll. Blocking foreground queries happen on the background
 /// executor.
-pub fn start(deck: WeakEntity<Deck>, state: std::sync::Arc<AppState>, cx: &mut gpui_kit::App) {
+pub fn start(
+    controller: WeakEntity<Controller>,
+    state: std::sync::Arc<AppState>,
+    cx: &mut gpui_kit::App,
+) {
     cx.spawn(async move |cx| {
         let mut watcher = ForegroundWatcher::new();
         let started = std::time::Instant::now();
@@ -174,43 +177,19 @@ pub fn start(deck: WeakEntity<Deck>, state: std::sync::Arc<AppState>, cx: &mut g
             // Offer the app on the settings page, where the user can correct
             // what it was taken for.
             if let Some(app) = app {
-                deck.update(cx, |deck, _cx| deck.on_foreground_app(app)).ok();
+                controller
+                    .update(cx, |controller, _cx| controller.on_foreground_app(app))
+                    .ok();
             }
 
-            // --- autosave (blocking flush, so off the UI thread) -----------
-            if let Some(previous_exe) = decision.autosave {
-                let state_bg = std::sync::Arc::clone(&state);
-                let saved = cx
-                    .background_spawn(async move {
-                        state_bg
-                            .save_instant_replay(
-                                Some(AUTOSAVE_SECONDS),
-                                SaveTrigger::Autosave,
-                                Some(previous_exe.clone()),
-                            )
-                            .map(|outcome| (outcome, previous_exe))
-                    })
-                    .await;
-
-                if let Ok((outcome, exe)) = saved {
-                        deck.update(cx, |deck, cx| {
-                            // The deck is usually hidden while a game exits, so
-                            // the native toast is the only feedback the user
-                            // gets.
-                            crate::platform::notify::clip_saved(
-                                &outcome.clip.file_name,
-                                outcome.clip.duration_seconds,
-                                SaveTrigger::Autosave.as_str(),
-                            );
-                            deck.on_clip_saved(outcome, format!("{exe} — last 30 s saved"));
-                            cx.notify();
-                        })
-                        .ok();
-                }
-                // `Err`: buffer not armed (or privacy refused) — nothing to save.
+            // Wait for the save: closing the gate below empties the buffer.
+            if let Some(game) = decision.autosave {
+                let Some(saved) = dispatch_weak(&controller, cx, |c| c.autosave(game)) else {
+                    return;
+                };
+                saved.await;
             }
 
-            // --- privacy gate ---------------------------------------------
             if let Some(gate) = decision.gate {
                 let state_bg = std::sync::Arc::clone(&state);
                 cx.background_spawn(async move { state_bg.set_privacy_gate(gate) })
@@ -222,16 +201,12 @@ pub fn start(deck: WeakEntity<Deck>, state: std::sync::Arc<AppState>, cx: &mut g
                 // runs when privacy is switched *off* is silent: the settings
                 // row already says it.
                 if settings.privacy_pause_when_unfocused {
-                    let (title, body) = if gate {
-                        ("Privacy mode paused", "No game is focused — nothing is being recorded.")
-                    } else {
-                        ("Privacy mode resumed", "Capture is live again.")
-                    };
-                    deck.update(cx, |deck, cx| {
-                        deck.status_info(title, body);
-                        cx.notify();
-                    })
-                    .ok();
+                    controller
+                        .update(cx, |controller, cx| {
+                            controller.on_privacy_gate(gate);
+                            cx.notify();
+                        })
+                        .ok();
                 }
             }
 

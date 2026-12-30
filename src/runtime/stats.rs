@@ -1,21 +1,20 @@
 //! 4 Hz telemetry.
 //!
 //! The old build emitted `yascreenclipper://stats` every 250 ms and `App.tsx` stored
-//! the payload. Here the loop writes the same snapshot into the deck's state
-//! and calls `cx.notify()`.
+//! the payload. Here the loop hands the same snapshot to the controller, and the
+//! deck follows it.
 //!
 //! **Why `engine.stats()` is also read on demand:** the emit came *after* a
 //! `spawn_blocking` in the old code, so the snapshot could lag a start/stop by
-//! up to 250 ms. That made ARM feel unresponsive. The deck therefore reads the
-//! engine directly right after an arm/disarm/save instead of waiting for the
-//! next tick.
+//! up to 250 ms. That made ARM feel unresponsive. Arming, disarming and saving
+//! therefore report fresh stats themselves instead of waiting for the next tick.
 
 use std::time::Duration;
 
 use gpui_kit::{AppContext as _, WeakEntity};
 
+use crate::controller::Controller;
 use crate::state::AppState;
-use crate::ui::deck::Deck;
 
 /// 4 Hz, matching the old emitter.
 pub const TICK: Duration = Duration::from_millis(250);
@@ -28,7 +27,11 @@ pub fn read_stats(state: &AppState) -> crate::media::recorder::EngineStats {
 
 /// Starts the loop. Returns immediately; the task lives until the view is
 /// dropped.
-pub fn start(deck: WeakEntity<Deck>, state: std::sync::Arc<AppState>, cx: &mut gpui_kit::App) {
+pub fn start(
+    controller: WeakEntity<Controller>,
+    state: std::sync::Arc<AppState>,
+    cx: &mut gpui_kit::App,
+) {
     cx.spawn(async move |cx| {
         loop {
             // Snapshot on the background pool and hand it back to the UI.
@@ -37,12 +40,12 @@ pub fn start(deck: WeakEntity<Deck>, state: std::sync::Arc<AppState>, cx: &mut g
                 .background_spawn(async move { state_bg.engine_stats() })
                 .await;
 
-            let alive = deck.update(cx, |deck, cx| {
-                deck.on_stats(stats);
+            let alive = controller.update(cx, |controller, cx| {
+                controller.on_stats(stats);
                 cx.notify();
             });
 
-            // The view was dropped (app quitting) — stop looping.
+            // The controller was dropped (app quitting) — stop looping.
             if alive.is_err() {
                 return;
             }

@@ -383,7 +383,7 @@ fn swap_binding(
 /// The live bindings.
 ///
 /// Owns the OS registrations for exactly as long as the app runs and keeps the
-/// id → intent map the drain task uses.
+/// id → action map the controller uses.
 pub struct Registered {
     /// `None` when the OS would not give us a hotkey manager at all. Controller
     /// bindings still work then.
@@ -506,24 +506,22 @@ impl Registered {
     }
 
     /// Which action a keyboard hotkey id maps to, if any.
-    pub fn intent_for(&self, id: u32) -> Option<crate::ui::deck::Intent> {
-        use crate::ui::deck::Intent;
+    pub fn action_for(&self, id: u32) -> Option<HotkeyAction> {
         if self.save.binding.keyboard_id() == Some(id) {
-            Some(Intent::Hotkey(HotkeyAction::Save))
+            Some(HotkeyAction::Save)
         } else if self.toggle.binding.keyboard_id() == Some(id) {
-            Some(Intent::Hotkey(HotkeyAction::Toggle))
+            Some(HotkeyAction::Toggle)
         } else {
             None
         }
     }
 
     /// Which action a gamepad button maps to, if any.
-    pub fn intent_for_button(&self, button: GamepadButton) -> Option<crate::ui::deck::Intent> {
-        use crate::ui::deck::Intent;
+    pub fn action_for_button(&self, button: GamepadButton) -> Option<HotkeyAction> {
         if self.save.binding == Binding::Gamepad(button) {
-            Some(Intent::Hotkey(HotkeyAction::Save))
+            Some(HotkeyAction::Save)
         } else if self.toggle.binding == Binding::Gamepad(button) {
-            Some(Intent::Hotkey(HotkeyAction::Toggle))
+            Some(HotkeyAction::Toggle)
         } else {
             None
         }
@@ -610,7 +608,6 @@ pub(crate) mod recorder {
 mod registration_tests {
     use super::recorder::Recorder;
     use super::*;
-    use crate::ui::deck::Intent;
 
     fn install(os: &Recorder, save: &str, toggle: &str) -> (Registered, Option<String>) {
         Registered::install_with(Some(Box::new(os.clone())), save, toggle)
@@ -624,12 +621,12 @@ mod registration_tests {
         reg
     }
 
-    fn intent(reg: &Registered, combo: &str) -> Option<Intent> {
-        reg.intent_for(parse(combo).unwrap().id())
+    fn action(reg: &Registered, combo: &str) -> Option<HotkeyAction> {
+        reg.action_for(parse(combo).unwrap().id())
     }
 
-    const SAVE: Option<Intent> = Some(Intent::Hotkey(HotkeyAction::Save));
-    const TOGGLE: Option<Intent> = Some(Intent::Hotkey(HotkeyAction::Toggle));
+    const SAVE: Option<HotkeyAction> = Some(HotkeyAction::Save);
+    const TOGGLE: Option<HotkeyAction> = Some(HotkeyAction::Toggle);
 
     #[test]
     fn a_corrupt_stored_combo_falls_back_to_the_default() {
@@ -637,16 +634,16 @@ mod registration_tests {
         let os = Recorder::default();
         let (reg, problem) = install(&os, "not+a+hotkey", "");
         assert_eq!(problem, None);
-        assert_eq!(intent(&reg, "Alt+C"), SAVE);
-        assert_eq!(intent(&reg, "Alt+Shift+C"), TOGGLE);
+        assert_eq!(action(&reg, "Alt+C"), SAVE);
+        assert_eq!(action(&reg, "Alt+Shift+C"), TOGGLE);
         assert!(os.holds("Alt+C") && os.holds("Alt+Shift+C"));
     }
 
     #[test]
     fn the_two_actions_never_alias_each_other() {
         let reg = installed(&Recorder::default());
-        assert_eq!(intent(&reg, "Alt+C"), SAVE);
-        assert_eq!(intent(&reg, "Alt+Shift+C"), TOGGLE);
+        assert_eq!(action(&reg, "Alt+C"), SAVE);
+        assert_eq!(action(&reg, "Alt+Shift+C"), TOGGLE);
     }
 
     #[test]
@@ -669,7 +666,7 @@ mod registration_tests {
 
         reg.rebind(HotkeyAction::Save, "Ctrl+Alt+F9").unwrap();
         assert!(os.holds("Ctrl+Alt+F9"), "the new combo must really work");
-        assert_eq!(intent(&reg, "Ctrl+Alt+F9"), SAVE);
+        assert_eq!(action(&reg, "Ctrl+Alt+F9"), SAVE);
         // The old combo belongs to the other app, so it is not ours to release.
         assert_eq!(os.drain_calls(), vec!["register"]);
     }
@@ -694,7 +691,7 @@ mod registration_tests {
             assert!(reg.rebind(HotkeyAction::Save, combo).is_err(), "{combo}");
         }
         reg.rebind(HotkeyAction::Save, "Pad+0").unwrap();
-        assert_eq!(reg.intent_for_button(GamepadButton::SOUTH), SAVE);
+        assert_eq!(reg.action_for_button(GamepadButton::SOUTH), SAVE);
     }
 
     #[test]
@@ -703,7 +700,7 @@ mod registration_tests {
         let mut reg = installed(&os);
         let err = reg.rebind(HotkeyAction::Save, "C").unwrap_err();
         assert!(err.contains("needs a modifier"), "{err}");
-        assert_eq!(intent(&reg, "Alt+C"), SAVE);
+        assert_eq!(action(&reg, "Alt+C"), SAVE);
         assert!(os.holds("Alt+C"));
     }
 
@@ -713,7 +710,7 @@ mod registration_tests {
         let mut reg = installed(&os);
         assert!(reg.rebind(HotkeyAction::Save, "Alt+C").is_ok());
         assert_eq!(os.drain_calls(), Vec::<&str>::new());
-        assert_eq!(intent(&reg, "Alt+C"), SAVE);
+        assert_eq!(action(&reg, "Alt+C"), SAVE);
     }
 
     /// The ordering contract: the new combo is registered *before* the old one
@@ -724,9 +721,9 @@ mod registration_tests {
         let mut reg = installed(&os);
         reg.rebind(HotkeyAction::Save, "Ctrl+Alt+F9").unwrap();
         assert_eq!(os.drain_calls(), vec!["register", "unregister"]);
-        assert_eq!(intent(&reg, "Ctrl+Alt+F9"), SAVE);
+        assert_eq!(action(&reg, "Ctrl+Alt+F9"), SAVE);
         // The old combo no longer maps to anything.
-        assert_eq!(intent(&reg, "Alt+C"), None);
+        assert_eq!(action(&reg, "Alt+C"), None);
         assert!(!os.holds("Alt+C"));
     }
 
@@ -739,7 +736,7 @@ mod registration_tests {
         assert!(err.contains("combo is taken"), "{err}");
         assert_eq!(os.drain_calls(), vec!["register"]);
         assert!(os.holds("Alt+C"));
-        assert_eq!(intent(&reg, "Alt+C"), SAVE);
+        assert_eq!(action(&reg, "Alt+C"), SAVE);
     }
 
     #[test]
@@ -760,13 +757,13 @@ mod registration_tests {
         let os = Recorder::default();
         let (mut reg, problem) = install(&os, "Pad+0", "Alt+Shift+C");
         assert_eq!(problem, None);
-        assert_eq!(reg.intent_for_button(GamepadButton::SOUTH), SAVE);
+        assert_eq!(reg.action_for_button(GamepadButton::SOUTH), SAVE);
         // The old keyboard combo is gone: one action has one binding.
-        assert_eq!(intent(&reg, "Alt+C"), None);
+        assert_eq!(action(&reg, "Alt+C"), None);
 
         reg.rebind(HotkeyAction::Save, "Pad+7").unwrap();
-        assert_eq!(reg.intent_for_button(GamepadButton::RIGHT_TRIGGER), SAVE);
-        assert_eq!(reg.intent_for_button(GamepadButton::SOUTH), None);
+        assert_eq!(reg.action_for_button(GamepadButton::RIGHT_TRIGGER), SAVE);
+        assert_eq!(reg.action_for_button(GamepadButton::SOUTH), None);
     }
 
     #[test]
@@ -776,8 +773,8 @@ mod registration_tests {
         let previous = reg.rebind(HotkeyAction::Save, "Ctrl+Alt+F9").unwrap();
         reg.restore(HotkeyAction::Save, previous);
         assert!(os.holds("Alt+C") && !os.holds("Ctrl+Alt+F9"));
-        assert_eq!(intent(&reg, "Alt+C"), SAVE);
-        assert_eq!(intent(&reg, "Ctrl+Alt+F9"), None);
+        assert_eq!(action(&reg, "Alt+C"), SAVE);
+        assert_eq!(action(&reg, "Ctrl+Alt+F9"), None);
     }
 
     #[test]

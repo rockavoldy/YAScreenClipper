@@ -31,15 +31,16 @@ cargo packager --release
 ## Architecture
 
 - `src/main.rs` → `yascreenclipper_lib::run()` → `app::run()` in `src/app.rs`. Bootstrap order matters: logging, the single-instance claim (`platform/instance.rs`), `AppState`, autostart reconciliation, gpui init/theme, tray + global hotkeys **on the main thread**, window, runtime loops, launch tasks.
-- `src/ui/deck.rs` is the single root view; `capture_card`, `library`, `settings`, `theme`, `thumbs` are its components. There is one window.
-- `src/state.rs` (`AppState`) replaces the old Tauri commands. Its methods are synchronous and potentially blocking. **Never call them from the render path** — use `cx.background_spawn(...)` and land back with `this.update(...)` + `cx.notify()`, as `src/runtime/*` does.
-- `src/runtime/*` holds background loops (4 Hz stats, 2 s foreground poll, ECO, tray/hotkey events). `src/policy/*` is pure, unit-tested UI/session logic (ported from the old Vitest suites).
+- `src/controller.rs` (`Controller`) decides what the app does, without any GPUI types. Buttons, tray, hotkeys and loops send it an `Intent` or news; it returns `Effect`s, which `src/runtime/driver.rs` carries out. Every arm, disarm, restart and save must go through it, because it runs one operation at a time.
+- `src/ui/deck.rs` is the single root view; `capture_card`, `settings`, `hotkey_input`, `theme` are its components. It shows the controller's `Snapshot` and holds only view state. There is one window. Nothing outside `src/ui` and `src/app.rs` may import `crate::ui`.
+- `src/state.rs` (`AppState`) replaces the old Tauri commands. Its methods are synchronous and potentially blocking. **Never call them from the render path**: return a `Job` from the controller, or use `cx.background_spawn(...)` as `src/runtime/*` does.
+- `src/runtime/*` holds the driver and the background loops (4 Hz stats, 2 s foreground poll, ECO, tray/hotkey events). `src/policy/*` is pure, unit-tested UI/session logic (ported from the old Vitest suites).
 - Windows is the only target: platform code calls Win32 directly, with no non-Windows stubs. Don't add them.
 
 ## Gotchas
 
 - **Never `use gpui_kit::*;` in a module containing `#[test]`** — gpui re-exports a `test` attribute macro that shadows the built-in and crashes rustc. Import names explicitly.
-- Tests needing a GPUI `Context` live in `src/ui/deck_tests.rs`, not inline in `deck.rs`; a `#[test]` there overflows the macro recursion budget (`#![recursion_limit = "512"]` exists for this).
+- Test behaviour in `controller.rs`, which needs no window: craft an `Outcome` instead of running a `Job`. Tests needing a GPUI `Context` live in `src/ui/deck_tests.rs`, not inline in `deck.rs`; a `#[test]` there overflows the macro recursion budget (`#![recursion_limit = "512"]` exists for this).
 - `AppState::new()` uses the real `%APPDATA%\YAScreenClipper` files. Tests must use `AppState::open` with paths in a temp folder (see `temp_state` in `state.rs`) and never touch user config.
 - `policy::eco::effective_config` is the only place that turns settings and ECO into a `RecorderConfig`. Pass it to `CaptureEngine` as a closure, so the engine reads the settings when the request's turn comes. Change settings only through `AppState::edit_settings`.
 - Global hotkeys are OS-exclusive per process. Tests drive a recorder trait instead of registering real hotkeys; keep it that way.

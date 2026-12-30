@@ -14,10 +14,10 @@ use std::time::Duration;
 
 use gpui_kit::{AppContext as _, WeakEntity};
 
+use crate::controller::Controller;
 use crate::policy::eco::{DEFAULT_WINDOW_MS, EcoHysteresis, EcoInput, decide_eco};
 use crate::power::PowerState;
 use crate::state::AppState;
-use crate::ui::deck::Deck;
 
 /// 5 s, matching the old `useEffect` poll.
 pub const POLL: Duration = Duration::from_secs(5);
@@ -63,10 +63,9 @@ impl Default for EcoRun {
     }
 }
 
-/// Starts the loop. `reading_power` is a function pointer rather than a call so
-/// the UI never depends on the Windows power module directly.
+/// Starts the loop.
 pub fn start(
-    deck: WeakEntity<Deck>,
+    controller: WeakEntity<Controller>,
     state: std::sync::Arc<AppState>,
     cx: &mut gpui_kit::App,
 ) {
@@ -92,11 +91,12 @@ pub fn start(
                     state.set_eco_active(active);
                 }
                 // Show the telemetry even when nothing changed.
-                deck.update(cx, |deck, cx| {
-                    deck.on_power_snapshot(power);
-                    cx.notify();
-                })
-                .ok();
+                controller
+                    .update(cx, |controller, cx| {
+                        controller.on_power(power);
+                        cx.notify();
+                    })
+                    .ok();
             }
 
             cx.background_executor().timer(POLL).await;

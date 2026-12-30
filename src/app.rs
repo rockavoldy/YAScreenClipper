@@ -18,32 +18,25 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 
+use crate::controller::Controller;
 use crate::platform::hotkeys::Registered;
 use crate::platform::instance::{self, Instance};
 use crate::platform::tray::{self, Tray, TrayAction};
+use crate::platform::{autostart, win32};
+use crate::runtime::driver::{dispatch, MainWindow};
 use crate::state::AppState;
 use crate::ui::deck::Deck;
 
-/// A GPUI global holding everything the runtime loops need.
-///
-/// Globals are the only way to reach app-wide state from `cx` inside a task
-/// without threading an `Arc` through every call site.
-pub struct Globals {
-    pub state: Arc<AppState>,
-    pub hotkeys: Arc<parking_lot::Mutex<Registered>>,
-    /// Kept alive here: dropping `TrayIcon` removes the icon.
-    pub tray: Option<Tray>,
-}
+/// Keeps the tray icon: dropping it removes it from the notification area.
+struct TrayHolder(#[allow(dead_code)] Option<Tray>);
 
-impl Global for Globals {}
+impl Global for TrayHolder {}
 
 /// What bootstrap hands over once the window is open.
 struct Startup {
     instance: Instance,
     tray: Option<Tray>,
     tray_actions: Receiver<TrayAction>,
-    /// Title and body of everything the user should know went wrong.
-    problems: Vec<(&'static str, String)>,
 }
 
 pub fn run() {
@@ -62,10 +55,9 @@ pub fn run() {
     // and a user who deleted the key by hand gets it back. Skipped when the
     // file could not be read: then the setting is not known, only defaulted.
     if state.settings_are_known() {
-        crate::platform::autostart::reconcile(state.settings_snapshot().launch_at_startup);
+        autostart::reconcile(state.settings_snapshot().launch_at_startup);
     }
 
-    let state_for_ui = Arc::clone(&state);
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         crate::ui::theme::init(cx);
@@ -80,25 +72,22 @@ pub fn run() {
         // buttons and the tray menu still work, and the user can rebind.
         let (hotkeys, hotkey_problem) =
             Registered::install(&settings.hotkey_save, &settings.hotkey_toggle);
-        let hotkeys = Arc::new(parking_lot::Mutex::new(hotkeys));
-
-        let settings_problem = state.settings_problem.clone();
+        let controller = cx.new(|_| {
+            let mut controller =
+                Controller::new(Arc::clone(&state), hotkeys, autostart::set_enabled);
+            if let Some(problem) = state.settings_problem.clone() {
+                controller.startup_problem("Settings not loaded", problem);
+            }
+            if let Some(problem) = hotkey_problem {
+                controller.startup_problem("Hotkey unavailable", problem);
+            }
+            controller
+        });
         let startup = Startup {
             instance,
             tray,
             tray_actions,
-            problems: settings_problem
-                .map(|body| ("Settings not loaded", body))
-                .into_iter()
-                .chain(hotkey_problem.map(|body| ("Hotkey unavailable", body)))
-                .collect(),
         };
-
-        cx.set_global(Globals {
-            state: Arc::clone(&state_for_ui),
-            hotkeys: Arc::clone(&hotkeys),
-            tray: None,
-        });
 
         // ------------------------------------------------------------------
         // Window
@@ -122,16 +111,15 @@ pub fn run() {
             ..Default::default()
         };
 
-        // The window opens asynchronously: the builder must own what it uses, and
-        // everything that needs the deck waits for the task in `on_deck_opened`.
-        let state_for_deck = Arc::clone(&state_for_ui);
-        let hotkeys_for_deck = Arc::clone(&hotkeys);
+        // The window opens asynchronously, so whatever needs it waits for the task
+        // in `on_deck_opened`.
+        let controller_for_deck = controller.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| Deck::new(window, cx, state_for_deck, hotkeys_for_deck))
+            cx.new(|cx| Deck::new(window, cx, controller_for_deck))
         });
         cx.spawn(async move |cx| match opening.await {
-            Ok((window_handle, deck)) => cx.update(|cx| {
-                on_deck_opened(window_handle, deck, state_for_ui, hotkeys, startup, cx)
+            Ok((window_handle, _deck)) => cx.update(|cx| {
+                on_deck_opened(window_handle, controller, state, startup, cx)
             }),
             Err(e) => {
                 log::error!("[yascreenclipper] could not open the deck: {e}");
@@ -147,9 +135,8 @@ pub fn run() {
 /// runtime loops and the launch tasks.
 fn on_deck_opened(
     window_handle: AnyWindowHandle,
-    deck: Entity<Deck>,
+    controller: Entity<Controller>,
     state: Arc<AppState>,
-    hotkeys: Arc<parking_lot::Mutex<Registered>>,
     startup: Startup,
     cx: &mut App,
 ) {
@@ -157,31 +144,16 @@ fn on_deck_opened(
         instance,
         tray,
         tray_actions,
-        problems,
     } = startup;
 
-    report_problems(&deck, problems, cx);
-
-    // `always_on_top` is applied once the HWND exists (next frame). The
-    // render method captures the handle; this task waits for it.
+    let hwnd = window_handle
+        .update(cx, |_, window, _cx| win32::hwnd(window))
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    cx.set_global(MainWindow(hwnd));
     if state.settings_snapshot().always_on_top {
-        let weak = deck.downgrade();
-        cx.spawn(async move |cx| {
-            // One frame is enough for `render` to capture the HWND.
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(120))
-                .await;
-            weak.update(cx, |deck, _cx| deck.hwnd)
-                .map(|hwnd| {
-                    cx.update(|cx| {
-                        crate::platform::win32::defer(cx, move || {
-                            crate::platform::win32::set_topmost(hwnd, true)
-                        })
-                    });
-                })
-                .ok();
-        })
-        .detach();
+        win32::defer(cx, move || win32::set_topmost(hwnd, true));
     }
 
     // Close means hide when `minimize_to_tray` is on; the deck's titlebar
@@ -190,32 +162,18 @@ fn on_deck_opened(
     // to a hidden window, so then it really closes, which quits the app through
     // gpui's last-window rule and stops the engine in `on_app_quit` below.
     let has_tray = tray.is_some();
-    let settings_for_close = Arc::clone(&state);
+    let state_for_close = Arc::clone(&state);
     window_handle
         .update(cx, |_, window, cx| {
-            let state = Arc::clone(&settings_for_close);
-            window.on_window_should_close(cx, move |window, cx| {
-                if has_tray && state.settings_snapshot().minimize_to_tray {
-                    // Returning `false` vetoes the close; the window is
-                    // hidden instead and the engine keeps running.
-                    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
-                    {
-                        if let raw_window_handle::RawWindowHandle::Win32(win32) =
-                            handle.as_raw()
-                        {
-                            // `ShowWindow` dispatches messages, so it must
-                            // not run while the App is borrowed inside this
-                            // close handler.
-                            let hwnd = win32.hwnd.get();
-                            crate::platform::win32::defer(cx, move || {
-                                crate::platform::win32::set_visible(hwnd, false)
-                            });
-                        }
-                    }
-                    false
-                } else {
-                    true
+            window.on_window_should_close(cx, move |_window, cx| {
+                let hide = has_tray && state_for_close.settings_snapshot().minimize_to_tray;
+                if hide {
+                    // `ShowWindow` dispatches messages, so it must not run while
+                    // the App is borrowed inside this close handler.
+                    win32::defer(cx, move || win32::set_visible(hwnd, false));
                 }
+                // `false` vetoes the close: the engine keeps running.
+                !hide
             });
         })
         .ok();
@@ -223,18 +181,16 @@ fn on_deck_opened(
     // ------------------------------------------------------------------
     // Runtime loops
     // ------------------------------------------------------------------
-    let weak = deck.downgrade();
+    let weak = controller.downgrade();
     crate::runtime::stats::start(weak.clone(), Arc::clone(&state), cx);
     crate::runtime::foreground::start(weak.clone(), Arc::clone(&state), cx);
     crate::runtime::eco::start(weak.clone(), Arc::clone(&state), cx);
-    crate::runtime::tray::spawn_hotkeys(weak.clone(), Arc::clone(&hotkeys), cx);
+    crate::runtime::tray::spawn_hotkeys(weak.clone(), cx);
     crate::runtime::gamepad::start(weak.clone(), cx);
     crate::runtime::tray::spawn_tray(weak.clone(), tray_actions, cx);
-    crate::runtime::tray::spawn_show_requests(weak.clone(), instance, cx);
+    crate::runtime::tray::spawn_show_requests(weak, instance, cx);
 
-    // Park the icon (when one was created) in the global so it is not
-    // dropped: dropping `TrayIcon` removes it from the notification area.
-    cx.global_mut::<Globals>().tray = tray;
+    cx.set_global(TrayHolder(tray));
 
     // Shut the encoder down on *every* exit path, not just the Quit button:
     // the OS close button, Alt+F4 and the tray's Quit all end here. This
@@ -249,64 +205,24 @@ fn on_deck_opened(
     // ------------------------------------------------------------------
     // Launch behaviour
     // ------------------------------------------------------------------
-    launch_tasks(Arc::clone(&state), deck.downgrade(), cx);
+    dispatch(&controller, cx, |controller| controller.arm_at_launch()).detach();
+    prune_old_clips(state, cx);
 }
 
-/// Puts start-up problems on the status line. There is only one line, so
-/// several problems share it.
-fn report_problems(deck: &Entity<Deck>, problems: Vec<(&'static str, String)>, cx: &mut App) {
-    let title = match problems.as_slice() {
-        [] => return,
-        [(title, _)] => *title,
-        _ => "Problems at startup",
-    };
-    let bodies: Vec<String> = problems.into_iter().map(|(_, body)| body).collect();
-    deck.update(cx, |deck, cx| {
-        deck.status_warn(title, &bodies.join(" "));
-        cx.notify();
-    });
-}
-
-/// Arm the buffer at launch and prune old clips, both off the UI thread.
-fn launch_tasks(state: Arc<AppState>, deck: WeakEntity<Deck>, cx: &mut App) {
-    let settings = state.settings_snapshot();
-
-    if settings.autostart_buffer {
-        let state_bg = Arc::clone(&state);
-        cx.spawn(async move |cx| {
-            let result = cx
-                .background_spawn(async move { state_bg.start_replay_buffer() })
-                .await;
-            match result {
-                Ok(_) => log::info!("[yascreenclipper] buffer armed at launch"),
-                Err(e) => log::warn!("[yascreenclipper] could not arm at launch: {e}"),
-            }
-            // Force a stats refresh so the pill flips to ARMED immediately.
-            deck.update(cx, |deck, cx| {
-                deck.on_stats(deck.state.engine_stats());
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+/// Deletes clips older than the user wants to keep, off the UI thread.
+fn prune_old_clips(state: Arc<AppState>, cx: &mut App) {
+    let days = state.settings_snapshot().auto_cleanup_days;
+    if days == 0 {
+        return;
     }
-
-    if settings.auto_cleanup_days > 0 {
-        let state_bg = Arc::clone(&state);
-        let days = settings.auto_cleanup_days;
-        cx.spawn(async move |cx| {
-            let deleted = cx
-                .background_spawn(async move { state_bg.cleanup_old_clips(days) })
-                .await;
-            match deleted {
-                Ok(0) => {}
-                Ok(n) => log::info!("[yascreenclipper] pruned {n} clips older than {days} days"),
-                Err(e) => log::warn!("[yascreenclipper] old clips were not pruned: {e}"),
-            }
-            let _ = cx;
-        })
-        .detach();
-    }
+    cx.background_spawn(async move {
+        match state.cleanup_old_clips(days) {
+            Ok(0) => {}
+            Ok(n) => log::info!("[yascreenclipper] pruned {n} clips older than {days} days"),
+            Err(e) => log::warn!("[yascreenclipper] old clips were not pruned: {e}"),
+        }
+    })
+    .detach();
 }
 
 fn init_logging() {

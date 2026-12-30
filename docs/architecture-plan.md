@@ -164,13 +164,15 @@ Today only Explorer and YAScreenClipper itself [count as "not a game"](../src/po
 
 ## Phase 4: move orchestration out of `Deck`
 
+Code written 2026-12-30, with controller tests. The app itself still needs a run on Windows.
+
 `Deck` is the view, the controller and, through `busy`, the concurrency guard. Auto-save and arming at launch bypass that guard. `platform::hotkeys` and every runtime loop import UI types.
 
-- [ ] Move `Intent` and `HotkeyAction` out of `ui::deck`.
-- [ ] Add a controller with no UI dependency that owns `AppState`, the hotkeys and the operation in progress.
-- [ ] Send every arm, disarm, save and restart through it, including auto-save and launch.
-- [ ] Replace `Result<_, String>` on the save path with a typed error. `Deck` currently [matches on message text](../src/ui/deck.rs#L469).
-- [ ] Reduce `Deck` to showing snapshots and sending intents.
+- [x] Move `Intent` and `HotkeyAction` out of `ui::deck`.
+- [x] Add a controller with no UI dependency that owns `AppState`, the hotkeys and the operation in progress.
+- [x] Send every arm, disarm, save and restart through it, including auto-save and launch.
+- [x] Replace `Result<_, String>` on the save path with a typed error. `Deck` currently [matches on message text](../src/ui/deck.rs#L469).
+- [x] Reduce `Deck` to showing snapshots and sending intents.
 
 **Done when** nothing in `platform` or `runtime` imports `crate::ui`, and controller tests cover overlapping operations without a window.
 

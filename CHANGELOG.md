@@ -162,6 +162,13 @@ IPC layer are gone.
   changes always end on the newest value and a queued restart can't re-arm a
   disarmed buffer. Quitting lets a running save finish and gives up on a stuck
   encoder after 5 seconds.
+- **Auto-save and arming at launch take turns with everything else.** Both used to
+  start even while a save or restart was running. Several encoder changes in a row
+  now lead to one extra restart instead of one each. A failed auto-save, and a
+  buffer that could not be armed at launch, are now shown on the status line.
+- **Pressing a hotkey while recording a new one no longer triggers it.** Windows
+  hands a registered combo to the app before the window sees it, so choosing the
+  current combo saved a clip and left the badge waiting.
 - **ECO survives re-arming and settings changes.** Both used to restore the full
   buffer while ECO was active. ECO also works again after being switched off and
   on. The 30 fps cap is gone: it was calculated but never applied.

@@ -541,6 +541,12 @@ impl CaptureEngine {
         self.shared.running.load(Ordering::Acquire)
     }
 
+    /// Tests have no GPU to run the engine on.
+    #[cfg(test)]
+    pub(crate) fn pretend_running(&self, running: bool) {
+        self.shared.running.store(running, Ordering::Release);
+    }
+
     pub fn stats(&self) -> EngineStats {
         let cfg = self.config.read().clone();
         let ring = self.shared.ring.lock();

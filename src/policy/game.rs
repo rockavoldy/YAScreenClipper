@@ -93,6 +93,20 @@ pub fn is_shell(exe: &str) -> bool {
     exe == "explorer.exe" || exe.starts_with("yascreenclipper")
 }
 
+/// How many recently focused apps are kept for the settings page.
+const RECENT_APPS: usize = 5;
+
+/// Puts `app` at the front of the recent list. The desktop and our own window
+/// are left out: they can never be games.
+pub fn remember_app(recent: &mut Vec<ForegroundApp>, app: ForegroundApp) {
+    if is_shell(&app.exe) {
+        return;
+    }
+    recent.retain(|a| a.exe != app.exe);
+    recent.insert(0, app);
+    recent.truncate(RECENT_APPS);
+}
+
 /// What the user picked for `exe`, if anything.
 pub fn user_choice(exe: &str, overrides: &[GameOverride]) -> Option<bool> {
     overrides
@@ -222,5 +236,21 @@ mod tests {
         }
         let unique: std::collections::HashSet<_> = KNOWN_NON_GAMES.iter().collect();
         assert_eq!(unique.len(), KNOWN_NON_GAMES.len(), "listed twice");
+    }
+
+    #[test]
+    fn recent_apps_are_newest_first_without_repeats_or_the_desktop() {
+        let mut recent = Vec::new();
+        for exe in ["a.exe", "b.exe", "explorer.exe", "a.exe", "yascreenclipper.exe"] {
+            remember_app(&mut recent, app(exe, None));
+        }
+        let names: Vec<_> = recent.iter().map(|a| a.exe.as_str()).collect();
+        assert_eq!(names, ["a.exe", "b.exe"]);
+
+        for i in 0..20 {
+            remember_app(&mut recent, app(&format!("{i}.exe"), None));
+        }
+        assert_eq!(recent.len(), RECENT_APPS);
+        assert_eq!(recent[0].exe, "19.exe");
     }
 }

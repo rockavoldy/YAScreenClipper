@@ -25,15 +25,16 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::controller::Intent;
 use crate::foreground::ForegroundApp;
+use crate::format;
 use crate::media::recorder::RateControl;
-use crate::policy::game::{basis, is_shell, user_choice, Basis};
+use crate::policy::game::{basis, user_choice, Basis};
 use crate::power::PowerState;
 use crate::settings::GameOverride;
 use crate::state::SettingsPatch;
 use crate::platform::hotkeys::HotkeyAction;
 use crate::ui::deck::Deck;
-use crate::ui::format;
 use crate::ui::theme::Palette;
 
 /// Buffer presets from the old settings panel.
@@ -60,7 +61,7 @@ impl Deck {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let settings = &self.settings;
+        let settings = &self.snapshot.settings;
 
         div()
             .flex()
@@ -625,7 +626,7 @@ impl Deck {
                             .label(retention_label(settings.auto_cleanup_days))
                             .tooltip("Delete older clips at launch. Favourites and renamed clips are kept.")
                             .on_click(cx.listener(|deck, _ev, _window, cx| {
-                                let next = next_retention(deck.settings.auto_cleanup_days);
+                                let next = next_retention(deck.snapshot.settings.auto_cleanup_days);
                                 deck.apply_patch(
                                     SettingsPatch {
                                         auto_cleanup_days: Some(next),
@@ -642,11 +643,11 @@ impl Deck {
                             .label("Simulate device loss")
                             .tooltip("Exercise the encoder's recovery path")
                             .on_click(cx.listener(|deck, _ev, _window, cx| {
-                                deck.simulate_device_loss(cx);
+                                deck.handle_intent(Intent::SimulateDeviceLoss, cx);
                             })),
                     ),
             ))
-            .children(self.power_telemetry(palette, self.power.as_ref()))
+            .children(self.power_telemetry(palette, self.snapshot.power.as_ref()))
             // --- about ------------------------------------------------------
             .child(self.section(
                 palette,
@@ -672,12 +673,12 @@ impl Deck {
                                 div()
                                     .font_family(crate::ui::theme::MONO)
                                     .text_xs()
-                                    .text_color(if self.update_error {
+                                    .text_color(if self.snapshot.update_failed {
                                         palette.danger
                                     } else {
                                         palette.muted
                                     })
-                                    .child(self.update_status.clone()),
+                                    .child(self.snapshot.update_status.clone()),
                             ),
                     )
                     .child(
@@ -693,7 +694,7 @@ impl Deck {
                                     .label("Check for updates")
                                     .tooltip("Compare with the newest release on GitHub")
                                     .on_click(cx.listener(|deck, _ev, _window, cx| {
-                                        deck.check_for_updates(cx);
+                                        deck.handle_intent(Intent::CheckForUpdates, cx);
                                     })),
                             )
                             .child(
@@ -935,7 +936,7 @@ impl Deck {
         action: HotkeyAction,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let recording = self.recording_hotkey == Some(action);
+        let recording = self.snapshot.recording_hotkey == Some(action);
         let label = self.hotkey_badge_label(action, accelerator);
 
         div()
@@ -977,8 +978,8 @@ impl Deck {
     /// The apps seen lately plus every app the user has marked, each with what
     /// it counts as and a way to change that.
     fn games_list(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let overrides = &self.settings.game_overrides;
-        let rows: Vec<_> = listed_apps(&self.recent_apps, overrides)
+        let overrides = &self.snapshot.settings.game_overrides;
+        let rows: Vec<_> = listed_apps(&self.snapshot.recent_apps, overrides)
             .into_iter()
             .map(|app| {
                 let choice = user_choice(&app.exe, overrides);
@@ -1061,7 +1062,7 @@ impl Deck {
     fn set_game_override(&mut self, exe: &str, pick: Option<bool>, cx: &mut Context<Self>) {
         self.apply_patch(
             SettingsPatch {
-                game_overrides: Some(with_choice(&self.settings.game_overrides, exe, pick)),
+                game_overrides: Some(with_choice(&self.snapshot.settings.game_overrides, exe, pick)),
                 ..Default::default()
             },
             cx,
@@ -1080,8 +1081,8 @@ impl Deck {
             power.battery_percent,
             format::gib(power.available_ram_bytes)
         );
-        let eco = if self.settings.adaptive_eco {
-            let input = crate::policy::eco::EcoInput::from_settings(&self.settings);
+        let eco = if self.snapshot.settings.adaptive_eco {
+            let input = crate::policy::eco::EcoInput::from_settings(&self.snapshot.settings);
             let decision = crate::policy::eco::decide_eco(power, &input);
             format!("ECO {}", if decision.active { decision.reason.as_str() } else { "idle" })
         } else {
@@ -1180,20 +1181,6 @@ pub fn slider_state(
         .min(min as f32)
         .step(step as f32)
         .default_value(value as f32)
-}
-
-/// How many recently focused apps the settings page offers.
-const RECENT_APPS: usize = 5;
-
-/// Puts `app` at the front of the recent list. The desktop and our own window
-/// are left out: they can never be games.
-pub(crate) fn remember_app(recent: &mut Vec<ForegroundApp>, app: ForegroundApp) {
-    if is_shell(&app.exe) {
-        return;
-    }
-    recent.retain(|a| a.exe != app.exe);
-    recent.insert(0, app);
-    recent.truncate(RECENT_APPS);
 }
 
 /// Recent apps, then apps the user marked that were not seen lately. Those may
@@ -1346,22 +1333,6 @@ mod tests {
             exe: exe.into(),
             fills_monitor: Some(true),
         }
-    }
-
-    #[test]
-    fn recent_apps_are_newest_first_without_repeats_or_the_desktop() {
-        let mut recent = Vec::new();
-        for exe in ["a.exe", "b.exe", "explorer.exe", "a.exe", "yascreenclipper.exe"] {
-            remember_app(&mut recent, app(exe));
-        }
-        let names: Vec<_> = recent.iter().map(|a| a.exe.as_str()).collect();
-        assert_eq!(names, ["a.exe", "b.exe"]);
-
-        for i in 0..20 {
-            remember_app(&mut recent, app(&format!("{i}.exe")));
-        }
-        assert_eq!(recent.len(), RECENT_APPS);
-        assert_eq!(recent[0].exe, "19.exe");
     }
 
     #[test]

@@ -29,7 +29,7 @@ use crate::foreground::{foreground_app, foreground_exe, ForegroundApp};
 use crate::media::library::{self, ClipMetadata};
 use crate::media::recorder::{
     enumerate_monitors, CaptureEngine, ClipWriteResult, Codec, EngineStats, MonitorInfo,
-    RateControl, RecorderConfig,
+    RateControl, RecorderConfig, RecorderError,
 };
 use crate::platform::hotkeys::{HotkeyAction, Registered};
 use crate::policy::game::{basis, classify, AppKind, Basis};
@@ -221,30 +221,24 @@ impl AppState {
         max_seconds: Option<f32>,
         trigger: SaveTrigger,
         game_override: Option<String>,
-    ) -> Result<SaveOutcome, String> {
+    ) -> Result<SaveOutcome, SaveError> {
         let folder = {
             let settings = self.settings.read();
             match game_override {
                 Some(exe) => folder_for(&settings, &exe, AppKind::Game),
-                None => save_folder(&settings, foreground_app().as_ref())?,
+                None => save_folder(&settings, foreground_app().as_ref()).map_err(SaveError::Privacy)?,
             }
         };
 
         // The guard is real, not decoration: two Alt+C presses must not race
         // the encoder.
-        let _guard = self
-            .flush_lock
-            .try_lock()
-            .ok_or_else(|| "Save replay already in progress".to_string())?;
+        let _guard = self.flush_lock.try_lock().ok_or(SaveError::InProgress)?;
 
         // Per-game organisation: route the flush into output_dir/<game>/. The
         // subfolder is recomputed on every save so it can never go stale.
         self.engine.set_output_subfolder(folder.clone());
 
-        let result: ClipWriteResult = self
-            .engine
-            .flush_to_disk(max_seconds)
-            .map_err(|e| e.to_string())?;
+        let result: ClipWriteResult = self.engine.flush_to_disk(max_seconds)?;
 
         let path = PathBuf::from(&result.path);
         let thumbnail = library::extract_thumbnail(
@@ -411,10 +405,6 @@ impl AppState {
 
     pub fn remove_clips_tag(&self, paths: &[String], tag: &str) -> u32 {
         self.clip_meta.lock().remove_tag_many(paths, tag)
-    }
-
-    pub fn monitors(&self) -> Vec<MonitorInfo> {
-        enumerate_monitors()
     }
 
     // -----------------------------------------------------------------------
@@ -652,6 +642,19 @@ impl SaveTrigger {
             SaveTrigger::Autosave => "autosave",
         }
     }
+}
+
+/// Why a save produced no clip. The text is for the user.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveError {
+    #[error("Save replay already in progress")]
+    InProgress,
+    /// Privacy mode refused, because the clip would show something other than a
+    /// game. Holds what the user can do about it.
+    #[error("{0}")]
+    Privacy(String),
+    #[error(transparent)]
+    Engine(#[from] RecorderError),
 }
 
 /// A finished save, returned to the caller instead of emitted as an event.
@@ -950,7 +953,7 @@ pub fn safe_to_raise_for(focused_exe: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::platform::hotkeys::recorder::Recorder;
     use crate::policy::eco::ECO_BUFFER_SECONDS;
@@ -961,7 +964,7 @@ mod tests {
 
     /// A state whose files all live in a fresh temp folder, never in the user's
     /// config. Returns the folder too; clips go to its `clips` subfolder.
-    fn temp_state(tag: &str) -> (AppState, PathBuf) {
+    pub(crate) fn temp_state(tag: &str) -> (AppState, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "yascreenclipper-state-{}-{tag}",
             std::process::id()
@@ -988,11 +991,11 @@ mod tests {
     }
 
     /// Makes every later settings save fail.
-    fn break_saving(dir: &Path) {
+    pub(crate) fn break_saving(dir: &Path) {
         std::fs::create_dir(dir.join("settings.json.tmp")).unwrap();
     }
 
-    fn hotkeys(os: &Recorder) -> Registered {
+    pub(crate) fn hotkeys(os: &Recorder) -> Registered {
         let (hotkeys, problem) =
             Registered::install_with(Some(Box::new(os.clone())), "Alt+C", "Alt+Shift+C");
         assert_eq!(problem, None);
@@ -1324,7 +1327,7 @@ mod tests {
         let err = state
             .save_instant_replay(None, SaveTrigger::Ui, Some("cs2.exe".into()))
             .expect_err("idle engine cannot flush");
-        assert!(!err.is_empty());
+        assert!(matches!(err, SaveError::Engine(RecorderError::NotRunning)), "{err}");
     }
 
     // ------------------------------------------------------- start-up

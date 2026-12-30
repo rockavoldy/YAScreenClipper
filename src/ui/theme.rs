@@ -13,6 +13,8 @@
 use gpui_kit::component::Theme;
 use gpui_kit::{App, FontWeight, Hsla, px, rgb};
 
+use crate::controller::Tone;
+
 pub const BACKGROUND: u32 = 0xffffff;
 pub const CHROME: u32 = 0xf3f3f3;
 pub const SURFACE: u32 = 0xffffff;
@@ -105,16 +107,6 @@ impl Default for Palette {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Status tones for the one-line status strip. Kept because the copy/tone pairing is a user-visible contract
-/// ("saved" is positive, "privacy blocked" is an error).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    Ok,
-    Warn,
-    Err,
-    Info,
 }
 
 /// Coarse armed state for pill/status coloring. Derived from `EngineStats`,
