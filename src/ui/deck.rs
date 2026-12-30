@@ -361,11 +361,9 @@ impl Deck {
         cx.notify();
 
         let state = Arc::clone(&self.state);
-        let buffer = self.settings.buffer_seconds;
-        let fps = self.settings.target_fps;
         cx.spawn(async move |deck, cx| {
             let result = cx
-                .background_spawn(async move { state.start_replay_buffer(buffer, fps) })
+                .background_spawn(async move { state.start_replay_buffer() })
                 .await;
             deck.update(cx, |deck, cx| {
                 deck.busy = false;
@@ -691,9 +689,8 @@ impl Deck {
     }
 
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        // Stop the encoder before the process dies: the engine holds GPU
-        // resources that must be released in order.
-        self.state.quit();
+        // The engine is stopped by the `on_app_quit` handler in `app`, which
+        // every exit path goes through.
         cx.quit();
     }
 

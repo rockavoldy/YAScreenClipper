@@ -287,6 +287,8 @@ pub enum RecorderError {
     NotRunning,
     #[error("capture engine is already running")]
     AlreadyRunning,
+    #[error("the app is shutting down")]
+    ShuttingDown,
     #[error("no frames in the rolling buffer yet")]
     EmptyBuffer,
     #[error("no compatible hardware encoder found (need NVENC, AMD AMF or Intel QSV)")]
@@ -456,8 +458,38 @@ impl Drop for FlushFlag<'_> {
     }
 }
 
+/// Joins `handle`, giving up at `deadline` if there is one. Returns whether the
+/// thread finished; if it did not, it is left running detached.
+pub(super) fn join_by(handle: std::thread::JoinHandle<()>, deadline: Option<Instant>) -> bool {
+    if let Some(deadline) = deadline {
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let _ = handle.join();
+    true
+}
+
+/// # Locks
+///
+/// `lifecycle` → `config` → (the caller's settings) → `ring`, always in that
+/// order. The config closures passed to [`start`](Self::start),
+/// [`restart`](Self::restart) and [`apply_live`](Self::apply_live) run while
+/// `config` is held, so whichever call comes last has read the newest settings.
+/// They must not call back into the engine, and callers must not hold a
+/// settings *write* lock across these calls.
 pub struct CaptureEngine {
     shared: Arc<SharedState>,
+    /// Serialises start, stop and restart. The value is whether the engine is
+    /// meant to be armed: a failed restart leaves it set, so the next settings
+    /// change tries again, while a disarm clears it and cancels restarts that
+    /// were still waiting for the lock.
+    lifecycle: Mutex<bool>,
+    /// Set once, on quit. Nothing starts after that.
+    closing: AtomicBool,
     config: RwLock<RecorderConfig>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     audio: Mutex<Option<crate::media::audio::AudioCapture>>,
@@ -489,6 +521,8 @@ impl CaptureEngine {
         let cfg = RecorderConfig::default();
         Self {
             shared: Arc::new(SharedState::new(&cfg)),
+            lifecycle: Mutex::new(false),
+            closing: AtomicBool::new(false),
             config: RwLock::new(cfg),
             worker: Mutex::new(None),
             audio: Mutex::new(None),
@@ -550,27 +584,81 @@ impl CaptureEngine {
         }
     }
 
+    /// Boots the whole pipeline. Returns as soon as the first key frame has
+    /// landed in the ring buffer (or after 2 s, whichever comes first) so the
+    /// UI can show "armed" without lying.
+    ///
+    /// `config` is called once this call owns the engine, not before, so a
+    /// request that had to wait still starts with the newest settings.
+    pub fn start(&self, config: impl FnOnce() -> RecorderConfig) -> RResult<EngineStats> {
+        let mut armed = self.lifecycle.lock();
+        let stats = self.start_locked(config)?;
+        *armed = true;
+        Ok(stats)
+    }
+
+    /// Rebuilds the pipeline, for settings that are fixed when it starts.
+    ///
+    /// Does nothing if the engine was disarmed while this call waited.
+    pub fn restart(&self, config: impl FnOnce() -> RecorderConfig) -> RResult<EngineStats> {
+        let armed = self.lifecycle.lock();
+        if !*armed {
+            return Ok(self.stats());
+        }
+        self.stop_locked(None);
+        self.start_locked(config)
+    }
+
+    pub fn stop(&self) {
+        let mut armed = self.lifecycle.lock();
+        *armed = false;
+        self.stop_locked(None);
+    }
+
+    /// Final stop, for quitting. Gives up at `deadline`, because the capture
+    /// thread can block inside the encoder driver and the process is about to
+    /// end anyway. Later calls return at once.
+    pub fn shutdown(&self, deadline: Instant) {
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Cuts short a start that is still waiting for its first frame.
+        self.shared.stop_requested.store(true, Ordering::Release);
+        let stopped = match self.lifecycle.try_lock_until(deadline) {
+            Some(mut armed) => {
+                *armed = false;
+                self.stop_locked(Some(deadline))
+            }
+            None => false,
+        };
+        if !stopped {
+            log::warn!("[yascreenclipper] the capture engine did not stop in time; quitting anyway");
+        }
+    }
+
     /// Makes `config` the engine's current one and sizes an empty ring for it.
-    fn install_config(&self, config: &RecorderConfig) {
-        *self.config.write() = config.clone();
+    fn install_config(&self, config: impl FnOnce() -> RecorderConfig) -> RecorderConfig {
+        let mut current = self.config.write();
+        *current = config();
         let mut ring = self.shared.ring.lock();
         // Audio and video must share one clock epoch from this point on. Done
         // under the ring lock because the privacy gate compares packet stamps
         // with this clock.
         self.shared.reanchor_clock();
-        ring.reset(config.buffer_seconds, config.bitrate_kbps);
+        ring.reset(current.buffer_seconds, current.bitrate_kbps);
+        current.clone()
     }
 
-    /// Boots the whole pipeline. Returns as soon as the first key frame has
-    /// landed in the ring buffer (or after 2 s, whichever comes first) so the
-    /// UI can show "armed" without lying.
-    pub fn start(&self, cfg: RecorderConfig) -> RResult<EngineStats> {
+    fn start_locked(&self, config: impl FnOnce() -> RecorderConfig) -> RResult<EngineStats> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(RecorderError::ShuttingDown);
+        }
         if self.is_running() {
             return Err(RecorderError::AlreadyRunning);
         }
+        let cfg = self.install_config(config);
         std::fs::create_dir_all(&cfg.output_dir)?;
 
-        self.install_config(&cfg);
         *self.shared.last_error.write() = None;
         self.shared.stop_requested.store(false, Ordering::Release);
         self.shared.running.store(true, Ordering::Release);
@@ -587,16 +675,7 @@ impl CaptureEngine {
             // Fresh engine → clear the previous run's audio error (the thread
             // re-populates it if it still cannot capture).
             *self.audio_error.lock() = None;
-            // Volumes are 0-100; the audio thread works in permille so a fresh
-            // engine always starts from the saved mix balance.
-            self.game_gain.store(
-                (cfg.game_volume.min(100) as u32) * 10,
-                Ordering::Release,
-            );
-            self.mic_gain.store(
-                (cfg.mic_volume.min(100) as u32) * 10,
-                Ordering::Release,
-            );
+            self.set_gains(&cfg);
             match crate::media::audio::AudioCapture::start(
                 cfg.capture_system_audio,
                 cfg.capture_microphone,
@@ -637,7 +716,9 @@ impl CaptureEngine {
         // Wait (bounded) for the pipeline to produce its first key frame.
         let deadline = Instant::now() + Duration::from_millis(2_000);
         while Instant::now() < deadline {
-            if matches!(*self.shared.state.read(), EngineState::Buffering) {
+            if matches!(*self.shared.state.read(), EngineState::Buffering)
+                || self.closing.load(Ordering::Acquire)
+            {
                 break;
             }
             if matches!(*self.shared.state.read(), EngineState::Error) {
@@ -647,7 +728,7 @@ impl CaptureEngine {
                     .read()
                     .clone()
                     .unwrap_or_else(|| "unknown capture failure".into());
-                self.stop();
+                self.stop_locked(None);
                 return Err(RecorderError::Other(msg));
             }
             std::thread::sleep(Duration::from_millis(15));
@@ -656,32 +737,47 @@ impl CaptureEngine {
         Ok(self.stats())
     }
 
-    pub fn stop(&self) {
+    /// Returns `false` if a thread was still running at `deadline`.
+    fn stop_locked(&self, deadline: Option<Instant>) -> bool {
         self.shared.stop_requested.store(true, Ordering::Release);
-        if let Some(a) = self.audio.lock().take() {
-            a.stop();
-        }
-        if let Some(h) = self.worker.lock().take() {
-            let _ = h.join();
+        let audio = self.audio.lock().take();
+        let worker = self.worker.lock().take();
+        let audio_done = audio.is_none_or(|a| a.stop(deadline));
+        let worker_done = worker.is_none_or(|h| join_by(h, deadline));
+        if !(audio_done && worker_done) {
+            return false;
         }
         self.shared.running.store(false, Ordering::Release);
         self.shared.set_state(EngineState::Idle);
         self.shared.ring.lock().clear();
+        true
     }
 
-    pub fn set_buffer_seconds(&self, seconds: u32) {
-        let seconds = seconds.clamp(5, 600);
-        let mut cfg = self.config.write();
-        cfg.buffer_seconds = seconds;
+    /// Pushes the settings a running engine can follow: buffer length, mix
+    /// balance and output folder. Everything else waits for the next start.
+    pub fn apply_live(&self, config: impl FnOnce() -> RecorderConfig) {
+        let mut current = self.config.write();
+        let next = config();
+        current.buffer_seconds = next.buffer_seconds;
+        current.game_volume = next.game_volume;
+        current.mic_volume = next.mic_volume;
+        current.output_dir = next.output_dir;
+        self.set_gains(&current);
+        // The bitrate stays the running encoder's own: `next` may already hold
+        // one that only applies after a restart.
         self.shared
             .ring
             .lock()
-            .set_window(seconds, cfg.bitrate_kbps);
+            .set_window(current.buffer_seconds, current.bitrate_kbps);
     }
 
-    /// Lets the running engine follow a folder change without a full restart.
-    pub fn set_output_dir(&self, dir: PathBuf) {
-        self.config.write().output_dir = dir;
+    /// Live mix balance. Volumes are 0-100; the audio thread works in permille
+    /// and picks new gains up on its next loop.
+    fn set_gains(&self, cfg: &RecorderConfig) {
+        self.game_gain
+            .store(cfg.game_volume.min(100) * 10, Ordering::Release);
+        self.mic_gain
+            .store(cfg.mic_volume.min(100) * 10, Ordering::Release);
     }
 
     /// Routes Alt+C flushes into `output_dir/<sub>/` (per-game folders). The
@@ -705,13 +801,6 @@ impl CaptureEngine {
 
     pub fn is_privacy_gated(&self) -> bool {
         self.shared.privacy_gate.load(Ordering::Acquire)
-    }
-
-    /// Live mix balance (0-100 each). The audio thread picks the new gains up
-    /// on its next loop — no engine restart needed.
-    pub fn set_audio_volumes(&self, game: u32, mic: u32) {
-        self.game_gain.store(game.min(100) * 10, Ordering::Release);
-        self.mic_gain.store(mic.min(100) * 10, Ordering::Release);
     }
 
     pub fn simulate_device_loss(&self) {
@@ -2641,7 +2730,7 @@ mod tests {
     /// GPU: the save path only needs the ring.
     fn armed_engine(cfg: RecorderConfig) -> CaptureEngine {
         let engine = CaptureEngine::new();
-        engine.install_config(&cfg);
+        engine.install_config(|| cfg);
         engine.shared.running.store(true, Ordering::Release);
         engine.shared.set_state(EngineState::Buffering);
         engine.shared.ring.lock().push(EncodedPacket {
@@ -2701,10 +2790,27 @@ mod tests {
     }
 
     #[test]
+    fn live_settings_reach_the_engine_and_encoder_settings_wait() {
+        let engine = CaptureEngine::new();
+        engine.install_config(|| config(60));
+        engine.apply_live(|| RecorderConfig {
+            game_volume: 40,
+            bitrate_kbps: 30_000,
+            output_dir: PathBuf::from("elsewhere"),
+            ..config(120)
+        });
+        let now = engine.config();
+        assert_eq!(now.buffer_seconds, 120);
+        assert_eq!(now.output_dir, PathBuf::from("elsewhere"));
+        assert_eq!(engine.game_gain.load(Ordering::Acquire), 400);
+        assert_eq!(now.bitrate_kbps, 12_000, "needs an encoder restart");
+    }
+
+    #[test]
     fn the_privacy_gate_set_before_a_start_holds_through_it() {
         let engine = CaptureEngine::new();
         engine.set_privacy_gate(true);
-        engine.install_config(&config(60));
+        engine.install_config(|| config(60));
         assert!(engine.stats().privacy_active);
         engine.shared.ring.lock().push(EncodedPacket {
             track: TrackKind::Audio,
@@ -2715,5 +2821,46 @@ mod tests {
             generation: 1,
         });
         assert_eq!(engine.stats().ring_bytes, 0);
+    }
+
+    #[test]
+    fn a_restart_after_a_disarm_does_not_rearm() {
+        let engine = CaptureEngine::new();
+        let stats = engine
+            .restart(|| panic!("a disarmed engine must not read a config"))
+            .unwrap();
+        assert_eq!(stats.state, EngineState::Idle);
+        assert!(!engine.is_running());
+    }
+
+    #[test]
+    fn nothing_starts_once_the_app_is_quitting() {
+        let engine = CaptureEngine::new();
+        engine.shutdown(Instant::now() + Duration::from_secs(1));
+        assert!(matches!(
+            engine.start(|| config(60)),
+            Err(RecorderError::ShuttingDown)
+        ));
+    }
+
+    #[test]
+    fn shutdown_gives_up_on_a_busy_engine() {
+        let engine = CaptureEngine::new();
+        // Another thread is in the middle of a start or stop that never ends.
+        let _busy = engine.lifecycle.lock();
+        let t0 = Instant::now();
+        engine.shutdown(t0 + Duration::from_millis(50));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_stuck_thread_is_abandoned_at_the_deadline() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        assert!(!join_by(stuck, Some(Instant::now() + Duration::from_millis(30))));
+        drop(release);
+        assert!(join_by(std::thread::spawn(|| {}), None));
     }
 }

@@ -3,20 +3,21 @@
 //! The deck polls the power snapshot every few seconds and runs [`decide_eco`]
 //! over it. When the machine is on battery at/below the configured threshold,
 //! or free RAM drops under the threshold, the rolling buffer shrinks to
-//! [`ECO_BUFFER_SECONDS`] (live, engine-only) and fps is capped at
-//! [`ECO_FPS`] (applies on the next engine start, same contract as profiles).
-//! When conditions clear, both restore to the user's configured values.
+//! [`ECO_BUFFER_SECONDS`]. When conditions clear, the configured length returns.
+//!
+//! [`effective_config`] is the only place that turns settings plus ECO into
+//! what the engine should be running. Nothing else may decide a buffer length.
 //!
 //! [`EcoHysteresis`] mirrors [`super::privacy::PrivacyGateHysteresis`]: the
 //! desired state must hold for the window before it flips, so a momentary RAM
 //! blip never churns the buffer or spams toasts.
 
+use crate::media::recorder::RecorderConfig;
 use crate::power::PowerState;
+use crate::settings::Settings;
 
 /// Ring length used while ECO is active.
 pub const ECO_BUFFER_SECONDS: u32 = 30;
-/// FPS cap applied on the next engine start while ECO is active.
-pub const ECO_FPS: u32 = 30;
 /// Default stability window: 6 s, matching `ECO_HYSTERESIS_MS` in `App.tsx`.
 pub const DEFAULT_WINDOW_MS: u64 = 6_000;
 
@@ -43,10 +44,18 @@ impl EcoReason {
 pub struct EcoDecision {
     pub active: bool,
     pub reason: EcoReason,
-    /// The buffer window that should be live right now.
-    pub eco_buffer_seconds: u32,
-    /// The fps cap that should apply (takes effect on the next engine start).
-    pub eco_fps: u32,
+}
+
+/// The engine configuration for these settings. `eco_active` only counts while
+/// the user has adaptive capture on, so turning it off restores the full buffer
+/// at once.
+pub fn effective_config(settings: &Settings, eco_active: bool) -> RecorderConfig {
+    let mut cfg = settings.to_recorder_config();
+    if eco_active && settings.adaptive_eco {
+        // Never *raise* the buffer: if the user configured 15 s, ECO keeps 15.
+        cfg.buffer_seconds = cfg.buffer_seconds.min(ECO_BUFFER_SECONDS);
+    }
+    cfg
 }
 
 /// The subset of settings the ECO decision reads.
@@ -55,18 +64,14 @@ pub struct EcoInput {
     pub adaptive_eco: bool,
     pub eco_battery_threshold_pct: u32,
     pub eco_ram_free_gbs: u32,
-    pub buffer_seconds: u32,
-    pub target_fps: u32,
 }
 
 impl EcoInput {
-    pub fn from_settings(s: &crate::settings::Settings) -> Self {
+    pub fn from_settings(s: &Settings) -> Self {
         Self {
             adaptive_eco: s.adaptive_eco,
             eco_battery_threshold_pct: s.eco_battery_threshold_pct,
             eco_ram_free_gbs: s.eco_ram_free_gbs,
-            buffer_seconds: s.buffer_seconds,
-            target_fps: s.target_fps,
         }
     }
 }
@@ -76,8 +81,6 @@ pub fn decide_eco(power: &PowerState, settings: &EcoInput) -> EcoDecision {
         return EcoDecision {
             active: false,
             reason: EcoReason::Off,
-            eco_buffer_seconds: settings.buffer_seconds,
-            eco_fps: settings.target_fps,
         };
     }
 
@@ -96,17 +99,6 @@ pub fn decide_eco(power: &PowerState, settings: &EcoInput) -> EcoDecision {
             EcoReason::Ram
         } else {
             EcoReason::Off
-        },
-        // Never *raise* the buffer: if the user configured 15 s, ECO keeps 15.
-        eco_buffer_seconds: if active {
-            settings.buffer_seconds.min(ECO_BUFFER_SECONDS)
-        } else {
-            settings.buffer_seconds
-        },
-        eco_fps: if active {
-            settings.target_fps.min(ECO_FPS)
-        } else {
-            settings.target_fps
         },
     }
 }
@@ -147,6 +139,13 @@ impl EcoHysteresis {
         None
     }
 
+    /// Forgets everything. Returns whether ECO was active.
+    pub fn reset(&mut self) -> bool {
+        let was_active = self.is_active();
+        *self = Self::new(self.window_ms);
+        was_active
+    }
+
     /// Call after the engine apply for the value `tick()` returned succeeded.
     pub fn commit(&mut self, value: bool) {
         self.applied = Some(value);
@@ -175,18 +174,14 @@ mod tests {
             adaptive_eco,
             eco_battery_threshold_pct: 30,
             eco_ram_free_gbs: 4,
-            buffer_seconds: 60,
-            target_fps: 60,
         }
     }
 
     #[test]
-    fn eco_off_keeps_the_configured_values() {
+    fn eco_off_is_never_active() {
         let d = decide_eco(&power(true, 5, 1), &input(false));
         assert!(!d.active);
         assert_eq!(d.reason, EcoReason::Off);
-        assert_eq!(d.eco_buffer_seconds, 60);
-        assert_eq!(d.eco_fps, 60);
     }
 
     #[test]
@@ -194,8 +189,6 @@ mod tests {
         let d = decide_eco(&power(false, 100, 16), &input(true));
         assert!(!d.active);
         assert_eq!(d.reason, EcoReason::Off);
-        assert_eq!(d.eco_buffer_seconds, 60);
-        assert_eq!(d.eco_fps, 60);
     }
 
     #[test]
@@ -203,8 +196,6 @@ mod tests {
         let d = decide_eco(&power(true, 20, 16), &input(true));
         assert!(d.active);
         assert_eq!(d.reason, EcoReason::Battery);
-        assert_eq!(d.eco_buffer_seconds, 30);
-        assert_eq!(d.eco_fps, 30);
     }
 
     #[test]
@@ -229,7 +220,6 @@ mod tests {
         let d = decide_eco(&power(false, 100, 3), &input(true));
         assert!(d.active);
         assert_eq!(d.reason, EcoReason::Ram);
-        assert_eq!(d.eco_buffer_seconds, 30);
     }
 
     #[test]
@@ -247,14 +237,22 @@ mod tests {
     }
 
     #[test]
-    fn eco_never_raises_a_shorter_configured_buffer_or_fps() {
-        let mut i = input(true);
-        i.buffer_seconds = 15;
-        i.target_fps = 24;
-        let d = decide_eco(&power(true, 5, 1), &i);
-        assert!(d.active);
-        assert_eq!(d.eco_buffer_seconds, 15);
-        assert_eq!(d.eco_fps, 24);
+    fn eco_only_shortens_the_buffer_and_only_while_enabled() {
+        let settings = |buffer_seconds, adaptive_eco| Settings {
+            buffer_seconds,
+            adaptive_eco,
+            ..Settings::default()
+        };
+        let live = |s: &Settings, active| effective_config(s, active).buffer_seconds;
+
+        assert_eq!(live(&settings(60, true), false), 60);
+        assert_eq!(live(&settings(60, true), true), ECO_BUFFER_SECONDS);
+        // Never raised above a shorter configured buffer.
+        assert_eq!(live(&settings(15, true), true), 15);
+        // Switched off while the loop still thinks ECO is active.
+        assert_eq!(live(&settings(60, false), true), 60);
+        // Nothing but the buffer changes.
+        assert_eq!(effective_config(&settings(60, true), true).target_fps, 60);
     }
 
     #[test]

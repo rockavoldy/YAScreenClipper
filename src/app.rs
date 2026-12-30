@@ -273,11 +273,9 @@ fn launch_tasks(state: Arc<AppState>, deck: WeakEntity<Deck>, cx: &mut App) {
 
     if settings.autostart_buffer {
         let state_bg = Arc::clone(&state);
-        let buffer = settings.buffer_seconds;
-        let fps = settings.target_fps;
         cx.spawn(async move |cx| {
             let result = cx
-                .background_spawn(async move { state_bg.start_replay_buffer(buffer, fps) })
+                .background_spawn(async move { state_bg.start_replay_buffer() })
                 .await;
             match result {
                 Ok(_) => log::info!("[yascreenclipper] buffer armed at launch"),

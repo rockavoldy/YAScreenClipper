@@ -218,11 +218,12 @@ impl AudioCapture {
         Ok(Self { stop, handles })
     }
 
-    pub fn stop(self) {
+    /// Returns `false` if the thread was still running at `deadline`.
+    pub fn stop(self, deadline: Option<std::time::Instant>) -> bool {
         self.stop.store(true, Ordering::Release);
-        for h in self.handles {
-            let _ = h.join();
-        }
+        self.handles
+            .into_iter()
+            .all(|h| super::recorder::join_by(h, deadline))
     }
 }
 

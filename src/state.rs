@@ -17,7 +17,9 @@
 //! updates the clip list and raises the toast itself.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use serde::{Deserialize, Serialize};
@@ -27,12 +29,16 @@ use crate::foreground::ForegroundGame;
 use crate::media::library::{self, ClipMetadata};
 use crate::media::recorder::{
     enumerate_monitors, CaptureEngine, ClipWriteResult, Codec, EngineStats, MonitorInfo,
-    RateControl,
+    RateControl, RecorderConfig,
 };
 use crate::platform::hotkeys::{HotkeyAction, Registered};
 use crate::settings::{
     CaptureProfile, LoadedSettings, ProfileMapEntry, Settings, SettingsStore,
 };
+
+/// How long quitting may wait for the engine and a running save. Quitting runs
+/// on the UI thread, so this is also the longest the window can hang.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 /// Shared application state.
 ///
@@ -47,15 +53,14 @@ pub struct AppState {
     store: SettingsStore,
     /// Why the saved settings are not in use, if they are not. For the user.
     pub settings_problem: Option<String>,
+    /// Whether ECO wants the short buffer right now, as decided by its loop.
+    eco_active: AtomicBool,
     /// Favourites + custom tags, persisted to `clip_meta.json` in AppData.
     pub clip_meta: Mutex<ClipMetaStore>,
     /// Guards against two `Alt+C` flushes racing each other. `try_lock` is the
     /// point: if a flush is already running the second press is rejected with
     /// "Save replay already in progress" instead of doubling encoder work.
     pub flush_lock: Arc<parking_lot::Mutex<()>>,
-    /// Serialises encoder re-creation. Rapid edits to fps/bitrate/codec queue
-    /// behind each other instead of interleaving `stop`/`start` on the engine.
-    pub restart_lock: parking_lot::Mutex<()>,
 }
 
 impl AppState {
@@ -81,9 +86,9 @@ impl AppState {
             settings: RwLock::new(settings),
             store,
             settings_problem: problem,
+            eco_active: AtomicBool::new(false),
             clip_meta: Mutex::new(clip_meta),
             flush_lock: Arc::new(parking_lot::Mutex::new(())),
-            restart_lock: parking_lot::Mutex::new(()),
         }
     }
 
@@ -105,6 +110,22 @@ impl AppState {
     // Buffer lifecycle
     // -----------------------------------------------------------------------
 
+    /// What the engine should be running right now.
+    ///
+    /// Arm, restart, settings changes and ECO all go through this, so none of
+    /// them can undo another. Pass it to the engine as a closure, never as a
+    /// value: the engine calls it once it is that request's turn.
+    fn effective_config(&self) -> RecorderConfig {
+        crate::policy::eco::effective_config(
+            &self.settings.read(),
+            self.eco_active.load(Ordering::Acquire),
+        )
+    }
+
+    fn apply_live_config(&self) {
+        self.engine.apply_live(|| self.effective_config());
+    }
+
     /// Sets the privacy gate from the current foreground. Done before the
     /// engine starts: the 2 s poll needs several seconds to notice the desktop,
     /// and everything until then would be recorded.
@@ -120,22 +141,15 @@ impl AppState {
     /// Blocking (encoder init takes 100-400 ms). Call via `background_spawn`.
     /// Returns the fresh stats so the caller can flip ARM/SAVE state without
     /// waiting for the next 250 ms telemetry tick.
-    pub fn start_replay_buffer(&self, buffer_seconds: u32, target_fps: u32) -> Result<EngineStats, String> {
-        let cfg = {
-            let mut s = self.settings.write();
-            s.buffer_seconds = buffer_seconds.clamp(5, 600);
-            s.target_fps = target_fps.clamp(24, 240);
-            let _ = self.store.save(&s);
-            s.to_recorder_config()
-        };
-        std::fs::create_dir_all(&cfg.output_dir).map_err(|e| e.to_string())?;
+    pub fn start_replay_buffer(&self) -> Result<EngineStats, String> {
         // Closing the gate clears the ring, so leave an armed engine alone; the
         // start below reports that case.
         if !self.engine.is_running() {
             self.prime_privacy_gate();
         }
-        self.engine.start(cfg).map_err(|e| e.to_string())?;
-        Ok(self.engine.stats())
+        self.engine
+            .start(|| self.effective_config())
+            .map_err(|e| e.to_string())
     }
 
     pub fn stop_replay_buffer(&self) -> EngineStats {
@@ -147,22 +161,17 @@ impl AppState {
     ///
     /// fps, bitrate, codec, rate control, GOP, monitor and audio source are
     /// baked into the MFT when the engine starts, so a settings edit can only
-    /// take effect by rebuilding it. The restart lock serialises back-to-back
-    /// requests (typing a bitrate fires one patch per accepted value): the last
-    /// caller always ends with an encoder built from the newest settings.
+    /// take effect by rebuilding it. The engine serialises back-to-back
+    /// requests (typing a bitrate fires one patch per accepted value) and reads
+    /// the settings when each one's turn comes, so the last always ends with an
+    /// encoder built from the newest settings. Does nothing once disarmed.
     ///
     /// Blocking (encoder init takes 100-400 ms). Call via `background_spawn`.
     pub fn restart_replay_buffer(&self) -> Result<EngineStats, String> {
-        let cfg = self.settings.read().to_recorder_config();
-        std::fs::create_dir_all(&cfg.output_dir).map_err(|e| e.to_string())?;
-
-        let _guard = self.restart_lock.lock();
         self.prime_privacy_gate();
-        if self.engine.is_running() {
-            self.engine.stop();
-        }
-        self.engine.start(cfg).map_err(|e| e.to_string())?;
-        Ok(self.engine.stats())
+        self.engine
+            .restart(|| self.effective_config())
+            .map_err(|e| e.to_string())
     }
 
     pub fn engine_stats(&self) -> EngineStats {
@@ -173,12 +182,11 @@ impl AppState {
         self.engine.is_running()
     }
 
-    /// Live-only apply: the engine's rolling window changes without touching
-    /// the persisted setting — persisting is [`Self::update_settings`]' job.
-    /// Adaptive ECO relies on this: it shrinks the ring under battery/RAM
-    /// pressure and restores it afterwards without clobbering the user's value.
-    pub fn set_live_buffer_seconds(&self, seconds: u32) {
-        self.engine.set_buffer_seconds(seconds.clamp(5, 600));
+    /// ECO switched on or off. Changes the live buffer length, never the saved
+    /// setting.
+    pub fn set_eco_active(&self, active: bool) {
+        self.eco_active.store(active, Ordering::Release);
+        self.apply_live_config();
     }
 
     pub fn set_privacy_gate(&self, gate: bool) {
@@ -482,14 +490,7 @@ impl AppState {
             }
         };
 
-        if patch.buffer_seconds.is_some() {
-            self.engine.set_buffer_seconds(settings.buffer_seconds);
-        }
-        self.engine
-            .set_audio_volumes(settings.game_volume, settings.mic_volume);
-        // Follow a new folder on the running engine, so the next save lands
-        // there without a restart.
-        self.engine.set_output_dir(self.output_dir());
+        self.apply_live_config();
         if patch.privacy_pause_when_unfocused.is_some() {
             // Follow the switch now instead of at the next 2 s poll.
             self.prime_privacy_gate();
@@ -581,7 +582,7 @@ impl AppState {
             s.apply_profile_values(&profile);
             Ok(())
         })?;
-        self.engine.set_buffer_seconds(settings.buffer_seconds);
+        self.apply_live_config();
         Ok(settings)
     }
 
@@ -599,8 +600,14 @@ impl AppState {
         }
     }
 
+    /// Stops the engine and lets a running save finish, because exiting in the
+    /// middle of one leaves a broken file. Gives up after [`SHUTDOWN_LIMIT`].
     pub fn quit(&self) {
-        self.engine.stop();
+        let deadline = Instant::now() + SHUTDOWN_LIMIT;
+        self.engine.shutdown(deadline);
+        if self.flush_lock.try_lock_until(deadline).is_none() {
+            log::warn!("[yascreenclipper] quitting while a save is still running");
+        }
     }
 }
 
@@ -976,6 +983,7 @@ pub fn get_foreground_game() -> Option<ForegroundGame> {
 mod tests {
     use super::*;
     use crate::platform::hotkeys::recorder::Recorder;
+    use crate::policy::eco::ECO_BUFFER_SECONDS;
 
     fn defaults() -> Settings {
         Settings::default()
@@ -1427,6 +1435,48 @@ mod tests {
         assert!(!os.holds("Alt+Shift+C"));
         let reopened = open_in(&dir).settings_snapshot();
         assert_eq!(reopened, state.settings_snapshot());
+    }
+
+    // ------------------------------------------------------- ECO
+
+    #[test]
+    fn eco_survives_a_rearm_and_a_settings_change() {
+        let (state, _dir) = temp_state("eco");
+        update(
+            &state,
+            SettingsPatch {
+                adaptive_eco: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let live = || state.engine.config().buffer_seconds;
+
+        state.set_eco_active(true);
+        assert_eq!(live(), ECO_BUFFER_SECONDS);
+        // What a start or restart would install.
+        assert_eq!(state.effective_config().buffer_seconds, ECO_BUFFER_SECONDS);
+
+        // A new length is saved, but ECO still caps what is live.
+        let longer = SettingsPatch {
+            buffer_seconds: Some(120),
+            ..Default::default()
+        };
+        assert_eq!(update(&state, longer).unwrap().buffer_seconds, 120);
+        assert_eq!(live(), ECO_BUFFER_SECONDS);
+
+        state.set_eco_active(false);
+        assert_eq!(live(), 120);
+
+        // Switching the feature off restores the buffer without waiting for
+        // the ECO loop.
+        state.set_eco_active(true);
+        let off = SettingsPatch {
+            adaptive_eco: Some(false),
+            ..Default::default()
+        };
+        update(&state, off).unwrap();
+        assert_eq!(live(), 120);
     }
 
     // ------------------------------------------------------- retention

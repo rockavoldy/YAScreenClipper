@@ -111,22 +111,24 @@ Several existing tests expect `rebind` to succeed without a manager. Switch them
 
 ## Phase 2: one owner for the engine
 
+Code written 2026-12-30. The Windows checks listed under "Done when" are still open.
+
 ### 2.1 Lifecycle lock
 
 `restart_lock` is in `AppState`, and arm, disarm and quit bypass it. [restart_replay_buffer](../src/state.rs#L113) also reads its config before taking the lock, so an older edit can win.
 
-- [ ] Move the lock into `CaptureEngine`, covering start, stop and restart.
-- [ ] Read the config after taking the lock.
-- [ ] Give shutdown a time limit. Quit waits for the capture thread on the UI thread, and that thread can block while [waiting for an encoder event](../src/media/recorder.rs#L2065).
+- [x] Move the lock into `CaptureEngine`, covering start, stop and restart.
+- [x] Read the config after taking the lock.
+- [x] Give shutdown a time limit. Quit waits for the capture thread on the UI thread, and that thread can block while [waiting for an encoder event](../src/media/recorder.rs#L2065).
 
 ### 2.2 One effective config
 
 Settings, ECO and engine start all write the live buffer length. Re-arming or restarting while ECO is active restores the full buffer, and [EcoRun](../src/runtime/eco.rs#L46) doesn't notice.
 
-- [ ] Add a pure function that builds the `RecorderConfig` from the settings and whether ECO is active.
-- [ ] Use it on arm, restart, settings changes and ECO changes. Remove `applied_buffer`.
-- [ ] Remove the parameters from `start_replay_buffer`, and stop it saving settings.
-- [ ] Either apply the ECO fps cap or remove it. It is calculated today but never used.
+- [x] Add a pure function that builds the `RecorderConfig` from the settings and whether ECO is active.
+- [x] Use it on arm, restart, settings changes and ECO changes. Remove `applied_buffer`.
+- [x] Remove the parameters from `start_replay_buffer`, and stop it saving settings.
+- [x] Either apply the ECO fps cap or remove it. It is calculated today but never used.
 
 ### 2.3 All-or-nothing settings updates
 

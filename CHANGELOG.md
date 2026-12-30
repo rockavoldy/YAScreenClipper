@@ -149,6 +149,14 @@ IPC layer are gone.
 - **The app can't become unreachable.** Closing the window hides it only when the
   tray icon exists; otherwise it quits. Starting the app a second time shows the
   running copy instead of starting another recorder.
+- **Arm, disarm, restart and quit no longer overlap.** The engine handles them one
+  at a time and reads the settings when each one's turn comes, so quick bitrate
+  changes always end on the newest value and a queued restart can't re-arm a
+  disarmed buffer. Quitting lets a running save finish and gives up on a stuck
+  encoder after 5 seconds.
+- **ECO survives re-arming and settings changes.** Both used to restore the full
+  buffer while ECO was active. ECO also works again after being switched off and
+  on. The 30 fps cap is gone: it was calculated but never applied.
 - **A rejected settings change leaves nothing behind.** If a hotkey, the startup
   entry, the output folder or the save fails, the whole change is undone. Parts of
   it used to stay in memory and could be saved later.
@@ -208,7 +216,7 @@ code are retained so a later plan can restore them without a migration.
 
 ### Tests
 
-- **174 Rust unit tests**, up from 8: the frontend Vitest suites were ported
+- **211 Rust unit tests**, up from 8: the frontend Vitest suites were ported
   one-for-one (privacy-gate hysteresis, ECO decision + hysteresis, selection
   ranges, gallery filter/sort/persistence, `split_at_seconds`), plus new tests
   for the accelerator formatter, autostart command line, CF_HDROP edge cases,
