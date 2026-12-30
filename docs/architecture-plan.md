@@ -22,6 +22,8 @@ Finish phase 4 before restoring the HUD or trimmer. Both would add more writers 
 
 ## Phase 1: fix the bugs
 
+Code written 2026-12-30. The Windows checks listed under "Done when" are still open.
+
 ### 1.0 Move the ring buffer into its own module
 
 - [x] Move `RollingRingBuffer`, `EncodedPacket`, `TrackKind` and `ring_cap_mb` from [recorder.rs](../src/media/recorder.rs#L315) to `src/media/ring.rs`, with no behaviour change.
@@ -102,8 +104,8 @@ Several existing tests expect `rebind` to succeed without a manager. Switch them
 [Closing the window](../src/app.rs#L178) hides it even if the tray icon failed to load. Nothing prevents a second copy from running, so relaunching starts another recorder that competes for hotkeys and settings.
 
 - [ ] Hide on close only when the tray icon exists. Otherwise close normally, and confirm that this quits the app and stops the engine.
-- [ ] Take a named mutex at the start of `app::run`, before `AppState::new` writes any settings.
-- [ ] Have a second launch tell the first to show its window, then exit.
+- [x] Take a named mutex at the start of `app::run`, before `AppState::new` writes any settings.
+- [x] Have a second launch tell the first to show its window, then exit.
 
 **Done when** checked by hand on Windows, including a run with tray creation forced to fail.
 

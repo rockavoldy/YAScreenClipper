@@ -30,7 +30,7 @@ cargo packager --release
 
 ## Architecture
 
-- `src/main.rs` → `yascreenclipper_lib::run()` → `app::run()` in `src/app.rs`. Bootstrap order matters: logging, `AppState`, autostart reconciliation, gpui init/theme, tray + global hotkeys **on the main thread**, window, runtime loops, launch tasks.
+- `src/main.rs` → `yascreenclipper_lib::run()` → `app::run()` in `src/app.rs`. Bootstrap order matters: logging, the single-instance claim (`platform/instance.rs`), `AppState`, autostart reconciliation, gpui init/theme, tray + global hotkeys **on the main thread**, window, runtime loops, launch tasks.
 - `src/ui/deck.rs` is the single root view; `capture_card`, `library`, `settings`, `theme`, `thumbs` are its components. There is one window.
 - `src/state.rs` (`AppState`) replaces the old Tauri commands. Its methods are synchronous and potentially blocking. **Never call them from the render path** — use `cx.background_spawn(...)` and land back with `this.update(...)` + `cx.notify()`, as `src/runtime/*` does.
 - `src/runtime/*` holds background loops (4 Hz stats, 2 s foreground poll, ECO, tray/hotkey events). `src/policy/*` is pure, unit-tested UI/session logic (ported from the old Vitest suites).

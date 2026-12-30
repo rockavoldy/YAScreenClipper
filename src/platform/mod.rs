@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod dialog;
 pub mod gamepad;
 pub mod hotkeys;
+pub mod instance;
 pub mod notify;
 pub mod tray;
 pub mod update;

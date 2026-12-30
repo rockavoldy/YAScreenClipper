@@ -20,6 +20,9 @@ use crate::ui::deck::{Deck, Intent};
 /// costs nothing measurable.
 pub const POLL: Duration = Duration::from_millis(50);
 
+/// A relaunch is rare and takes far longer than this by itself.
+const SHOW_POLL: Duration = Duration::from_millis(200);
+
 /// Drains [`TrayAction`]s into the deck.
 pub fn spawn_tray(deck: WeakEntity<Deck>, tray: Receiver<TrayAction>, cx: &mut gpui_kit::App) {
     cx.spawn(async move |cx| {
@@ -44,6 +47,28 @@ pub fn spawn_tray(deck: WeakEntity<Deck>, tray: Receiver<TrayAction>, cx: &mut g
                 }
             }
             cx.background_executor().timer(POLL).await;
+        }
+    })
+    .detach();
+}
+
+/// Shows the deck when a second launch asks for it. Also keeps the
+/// single-instance claim alive for as long as the deck exists.
+pub fn spawn_show_requests(
+    deck: WeakEntity<Deck>,
+    instance: crate::platform::instance::Instance,
+    cx: &mut gpui_kit::App,
+) {
+    cx.spawn(async move |cx| {
+        loop {
+            if instance.take_show_request()
+                && deck
+                    .update(cx, |deck, cx| deck.handle_intent(Intent::ShowWindow, cx))
+                    .is_err()
+            {
+                return;
+            }
+            cx.background_executor().timer(SHOW_POLL).await;
         }
     })
     .detach();

@@ -2,7 +2,7 @@
 //!
 //! Order matters and mirrors the Tauri `setup` hook:
 //!
-//! 1. logging, settings, shared state
+//! 1. logging, the single-instance claim, then settings and shared state
 //! 2. `gpui_kit::init` + theme
 //! 3. **autostart reconciliation** (the setting wins over a stale registry key)
 //! 4. tray icon and global hotkeys — both must be created on this thread
@@ -19,6 +19,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 
 use crate::platform::hotkeys::Registered;
+use crate::platform::instance::{self, Instance};
 use crate::platform::tray::{self, Tray, TrayAction};
 use crate::state::AppState;
 use crate::ui::deck::Deck;
@@ -38,6 +39,7 @@ impl Global for Globals {}
 
 /// What bootstrap hands over once the window is open.
 struct Startup {
+    instance: Instance,
     tray: Option<Tray>,
     tray_actions: Receiver<TrayAction>,
     /// Title and body of everything the user should know went wrong.
@@ -46,6 +48,12 @@ struct Startup {
 
 pub fn run() {
     init_logging();
+
+    // Before anything that reads or writes the settings: a second copy must
+    // leave them alone.
+    let Some(instance) = instance::claim() else {
+        return;
+    };
 
     let state = Arc::new(AppState::new());
 
@@ -76,6 +84,7 @@ pub fn run() {
 
         let settings_problem = state.settings_problem.clone();
         let startup = Startup {
+            instance,
             tray,
             tray_actions,
             problems: settings_problem
@@ -124,7 +133,11 @@ pub fn run() {
             Ok((window_handle, deck)) => cx.update(|cx| {
                 on_deck_opened(window_handle, deck, state_for_ui, hotkeys, startup, cx)
             }),
-            Err(e) => log::error!("[yascreenclipper] could not open the deck: {e}"),
+            Err(e) => {
+                log::error!("[yascreenclipper] could not open the deck: {e}");
+                // Staying alive without a window would block every later launch.
+                cx.update(|cx| cx.quit());
+            }
         })
         .detach();
     });
@@ -141,6 +154,7 @@ fn on_deck_opened(
     cx: &mut App,
 ) {
     let Startup {
+        instance,
         tray,
         tray_actions,
         problems,
@@ -172,13 +186,16 @@ fn on_deck_opened(
 
     // Close means hide when `minimize_to_tray` is on; the deck's titlebar
     // button does the same, and `on_window_should_close` covers the OS path
-    // (Alt+F4, taskbar close).
+    // (Alt+F4, taskbar close). Without a tray icon there would be no way back
+    // to a hidden window, so then it really closes, which quits the app through
+    // gpui's last-window rule and stops the engine in `on_app_quit` below.
+    let has_tray = tray.is_some();
     let settings_for_close = Arc::clone(&state);
     window_handle
         .update(cx, |_, window, cx| {
             let state = Arc::clone(&settings_for_close);
             window.on_window_should_close(cx, move |window, cx| {
-                if state.settings_snapshot().minimize_to_tray {
+                if has_tray && state.settings_snapshot().minimize_to_tray {
                     // Returning `false` vetoes the close; the window is
                     // hidden instead and the engine keeps running.
                     if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
@@ -213,6 +230,7 @@ fn on_deck_opened(
     crate::runtime::tray::spawn_hotkeys(weak.clone(), Arc::clone(&hotkeys), cx);
     crate::runtime::gamepad::start(weak.clone(), cx);
     crate::runtime::tray::spawn_tray(weak.clone(), tray_actions, cx);
+    crate::runtime::tray::spawn_show_requests(weak.clone(), instance, cx);
 
     // Park the icon (when one was created) in the global so it is not
     // dropped: dropping `TrayIcon` removes it from the notification area.

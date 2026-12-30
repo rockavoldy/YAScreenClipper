@@ -146,6 +146,9 @@ IPC layer are gone.
   own, so losing one combo no longer disables both. The status line names the
   combo that failed, and choosing a new one (or the same one again) registers it
   without a restart. Rebinding used to report success and do nothing.
+- **The app can't become unreachable.** Closing the window hides it only when the
+  tray icon exists; otherwise it quits. Starting the app a second time shows the
+  running copy instead of starting another recorder.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 
