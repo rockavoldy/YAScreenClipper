@@ -1,0 +1,35 @@
+name: Locate fxc.exe
+description: Finds the Windows HLSL compiler and sets GPUI_FXC_PATH for the steps that follow.
+
+# gpui's Windows backend compiles its HLSL shaders with fxc.exe, in debug and
+# release builds alike. Its build script can find the compiler on its own
+# through the SDK registry key. Pinning the path here removes the guesswork, and
+# turns a bare "Failed to find fxc.exe" panic into a message that says what is
+# missing.
+runs:
+  using: composite
+  steps:
+    - name: Locate fxc.exe (Windows HLSL compiler)
+      shell: pwsh
+      run: |
+        $fxc = $null
+        if (Get-Command fxc.exe -ErrorAction SilentlyContinue) {
+          $fxc = (Get-Command fxc.exe).Source
+        }
+        if (-not $fxc) {
+          $sdkKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Microsoft SDKs\Windows\v10.0'
+          if (Test-Path $sdkKey) {
+            $root = (Get-ItemProperty $sdkKey).InstallationFolder
+            if ($root) {
+              $fxc = Get-ChildItem -Path (Join-Path $root 'bin') -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'x64' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+            }
+          }
+        }
+        if (-not $fxc) {
+          throw "fxc.exe not found. The Windows SDK is required to build the HLSL shaders."
+        }
+        Write-Host "fxc.exe: $fxc"
+        "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

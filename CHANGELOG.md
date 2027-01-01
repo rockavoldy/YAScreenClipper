@@ -263,6 +263,8 @@ code are retained so a later plan can restore them without a migration.
 - CI fails on clippy warnings. The existing ones are fixed.
 - A release is one choice: major, minor or patch. The workflow bumps `Cargo.toml`
   itself, and only commits and tags once the build succeeded.
+- Releases build faster. The tests run next to the build instead of before it,
+  and `cargo-packager` comes from a cache that CI keeps filled.
 
 ## [1.4.2] - 2026-08-11
 

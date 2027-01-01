@@ -47,7 +47,7 @@ cargo packager --release
 - Settings JSON is camelCase and byte-compatible with the old Tauri build — keep field names, defaults, and clamps. Data files: `%APPDATA%\YAScreenClipper\{settings.json,clip_meta.json,yascreenclipper.log}` (the app only reads `clip_meta.json`, for the favourites that clean-up must skip); clips default to `%USERPROFILE%\Videos\YAScreenClipper`.
 - Many features are **deferred but still persisted/inert**: REC HUD, video playback, trimmer/split/PNG/GIF UI, per-game profile editor, STATS tab, onboarding, signed auto-update. The settings fields and engine code exist; do not assume the UI is wired. `CHANGELOG.md` is the authoritative list.
 - Keep the release profile (`opt-level = "s"`, `lto`, `panic = "abort"`, `strip`) — it produces the intended single ~6 MB exe.
-- Release: run `release.yml` from the Actions tab and pick major, minor or patch. It bumps `Cargo.toml` and `Cargo.lock`, builds, then commits, tags and publishes. Don't bump the version or push tags by hand. Installer names and `latest.json` derive from the manifest version.
+- Release: run `release.yml` from the Actions tab and pick major, minor or patch. It runs the tests and builds the bumped version in parallel jobs, and commits, tags and publishes only if both succeed. Don't bump the version or push tags by hand. Installer names and `latest.json` derive from the manifest version.
 - `build.rs` embeds the icon via `rc.exe` (missing compiler is only a warning), delay-loads Media Foundation, and must **not** add a second manifest (causes `CVT1100: duplicate resource`; gpui already embeds one).
 - Windows FFI splits crate versions: the engine pins `windows 0.58`, UI/tray pull `windows-sys 0.61`. `platform/win32.rs` passes HWNDs as `isize`; don't hand typed HWNDs across that boundary.
 - Logging uses `RUST_LOG` via `env_logger`, defaulting to `yascreenclipper=info,warn`. Release builds are `windows_subsystem = "windows"` (no console), so `src/logging.rs` writes to `%APPDATA%\YAScreenClipper\yascreenclipper.log` there, panics included.
@@ -57,4 +57,4 @@ cargo packager --release
 
 - `README.md` — build/packaging and the cross-check from a non-Windows host.
 - `CHANGELOG.md` — Tauri→GPUI migration, remaining deferred features.
-- `.github/workflows/ci.yml`, `release.yml` — exact gates and release/version rules.
+- `.github/workflows/ci.yml`, `release.yml` — exact gates and release/version rules. Steps they share are in `.github/actions/`, which also pins the `cargo-packager` version.

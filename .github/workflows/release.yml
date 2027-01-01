@@ -2,10 +2,15 @@ name: Release
 
 # Bumps the version, builds the Windows installers and publishes them.
 #
-# Run it from the Actions tab and pick what to bump. The workflow raises the
-# version in `Cargo.toml` and `Cargo.lock`, tests and builds that, and only then
-# pushes the version commit to `main` along with its `v1.2.3` tag. A failed build
-# therefore changes nothing, and can simply be run again.
+# Run it from the Actions tab and pick what to bump. Two jobs start side by side:
+# one runs the tests, the other raises the version in `Cargo.toml` and
+# `Cargo.lock` and builds that. Only when both succeed does a third job push the
+# version commit to `main` along with its `v1.2.3` tag and publish the release. A
+# failed test or build therefore changes nothing, and can simply be run again.
+#
+# There is no cache of compiled dependencies here. GitHub deletes a cache nobody
+# used for 7 days, so releases kept starting without one, and then spent 40
+# seconds saving 1.3 GB for the next.
 #
 # The installers come from
 #
@@ -42,14 +47,17 @@ concurrency:
   group: release
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # Every build here starts from nothing, so incremental data is wasted work.
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  package:
-    name: Windows package
+  # A build that fails its own test suite must not be published.
+  test:
+    name: Unit tests
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -58,41 +66,27 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: . -> target
+      - name: Locate fxc.exe
+        uses: ./.github/actions/locate-fxc
 
-      # gpui's Windows backend compiles its HLSL shaders with fxc.exe, and its
-      # build script only does that in a release build (`not(debug_assertions)`)
-      # - which is exactly what a release is. Without the compiler the build
-      # dies with a bare "Failed to find fxc.exe" panic. The script can find it
-      # on its own through the SDK registry key, but pinning the path here
-      # removes the guesswork.
-      - name: Locate fxc.exe (Windows HLSL compiler)
-        shell: pwsh
-        run: |
-          $fxc = $null
-          if (Get-Command fxc.exe -ErrorAction SilentlyContinue) {
-            $fxc = (Get-Command fxc.exe).Source
-          }
-          if (-not $fxc) {
-            $sdkKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Microsoft SDKs\Windows\v10.0'
-            if (Test-Path $sdkKey) {
-              $root = (Get-ItemProperty $sdkKey).InstallationFolder
-              if ($root) {
-                $fxc = Get-ChildItem -Path (Join-Path $root 'bin') -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
-                  Where-Object { $_.FullName -match 'x64' } |
-                  Sort-Object FullName -Descending |
-                  Select-Object -First 1 -ExpandProperty FullName
-              }
-            }
-          }
-          if (-not $fxc) {
-            throw "fxc.exe not found. The Windows SDK is required to build the HLSL shaders."
-          }
-          Write-Host "fxc.exe: $fxc"
-          "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Unit tests
+        run: cargo test --locked
+
+  package:
+    name: Windows package
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Locate fxc.exe
+        uses: ./.github/actions/locate-fxc
 
       - name: Bump the version
         id: version
@@ -130,25 +124,24 @@ jobs:
           # Brings our own entry in Cargo.lock along and leaves the rest alone.
           cargo update --workspace
 
+          # The publish job commits exactly this. A patch, because git writes it
+          # with the line endings of the repository, not those of Windows.
+          git diff -- Cargo.toml Cargo.lock > version.patch
+
           echo "Releasing $version (was $current)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
-      # A build that fails its own test suite must not be published.
-      - name: Unit tests
-        run: cargo test --locked
-
       - name: Build release binary
         run: cargo build --release --locked
 
-      # cargo-packager downloads the NSIS and WiX toolchains on first use, so
-      # the runner needs no extra setup. The version is pinned to the one the
-      # packaging config in Cargo.toml was written against: a newer release
-      # could change the config schema (`Config` is `deny_unknown_fields`) and
-      # break the release build.
+      # After the build on purpose: when a release is started right after a push,
+      # CI has had the time to put the executable in the cache.
       - name: Install cargo-packager
-        run: cargo install cargo-packager --version 0.11.8 --locked
+        uses: ./.github/actions/cargo-packager
 
+      # cargo-packager downloads the NSIS and WiX toolchains on first use, so
+      # the runner needs no extra setup.
       - name: Build installers
         run: cargo packager --release
 
@@ -196,13 +189,43 @@ jobs:
           path: artifacts/
           if-no-files-found: error
 
-      # The build worked, so the version is final. Pushes made with the
-      # workflow's own token do not start other workflows.
+      - name: Upload the version bump
+        uses: actions/upload-artifact@v4
+        with:
+          name: version-bump
+          path: version.patch
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The commit the other two jobs tested and built, even if main has moved.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the version bump
+        uses: actions/download-artifact@v4
+        with:
+          name: version-bump
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: yascreenclipper-${{ needs.package.outputs.version }}-windows
+          path: artifacts/
+
+      # The tests and the build worked, so the version is final. Pushes made with
+      # the workflow's own token do not start other workflows.
       - name: Commit and tag the version
         shell: bash
         env:
-          TAG: ${{ steps.version.outputs.tag }}
+          TAG: ${{ needs.package.outputs.tag }}
         run: |
+          git apply --index version.patch
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "release: $TAG" -- Cargo.toml Cargo.lock
@@ -220,10 +243,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: YAScreenClipper ${{ steps.version.outputs.version }}
+          tag_name: ${{ needs.package.outputs.tag }}
+          name: YAScreenClipper ${{ needs.package.outputs.version }}
           body: |
-            Windows installers for YAScreenClipper ${{ steps.version.outputs.version }}.
+            Windows installers for YAScreenClipper ${{ needs.package.outputs.version }}.
 
             * **NSIS setup** (`-setup.exe`) — recommended, installs per-user and adds a Start-menu shortcut.
             * **MSI** (`_x64_en-US.msi`) — for managed/silent deployments.

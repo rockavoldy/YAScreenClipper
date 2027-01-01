@@ -1,0 +1,43 @@
+name: Install cargo-packager
+description: Installs the pinned cargo-packager, from the cache when it is there.
+
+# Compiling cargo-packager takes over two minutes and the project publishes no
+# binaries, so the built executable is cached.
+#
+# GitHub deletes a cache nobody used for 7 days, and releases can be further
+# apart than that. `ci.yml` therefore runs this on every push to main, so the
+# release that follows finds the executable ready.
+#
+# The version is pinned to the one the packaging config in Cargo.toml was
+# written against: a newer release could change the config schema (`Config` is
+# `deny_unknown_fields`) and break the release build.
+inputs:
+  version:
+    description: The cargo-packager version to install.
+    default: "0.11.8"
+
+runs:
+  using: composite
+  steps:
+    - name: Restore cargo-packager
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cargo/bin/cargo-packager.exe
+        key: cargo-packager-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Build cargo-packager
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        VERSION: ${{ inputs.version }}
+      run: cargo install cargo-packager --version $env:VERSION --locked
+
+    # Saved right away rather than at the end of the job, so it is kept even
+    # when a later step fails.
+    - name: Save cargo-packager
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cargo/bin/cargo-packager.exe
+        key: ${{ steps.cache.outputs.cache-primary-key }}
