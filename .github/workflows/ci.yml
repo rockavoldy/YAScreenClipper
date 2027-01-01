@@ -45,37 +45,8 @@ jobs:
         with:
           workspaces: . -> target
 
-      # gpui's Windows backend compiles its HLSL shaders with fxc.exe, which
-      # ships with the Windows SDK. gpui finds it through the SDK registry key
-      # on its own; locating it here turns a confusing "Failed to find
-      # fxc.exe" panic into an actionable message, and pinning the path makes
-      # the build independent of that lookup.
-      - name: Locate fxc.exe (Windows HLSL compiler)
-        shell: pwsh
-        run: |
-          $fxc = $null
-          if (Get-Command fxc.exe -ErrorAction SilentlyContinue) {
-            $fxc = (Get-Command fxc.exe).Source
-          }
-          if (-not $fxc) {
-            $sdkKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Microsoft SDKs\Windows\v10.0'
-            if (Test-Path $sdkKey) {
-              $root = (Get-ItemProperty $sdkKey).InstallationFolder
-              if ($root) {
-                $fxc = Get-ChildItem -Path (Join-Path $root 'bin') -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue |
-                  Where-Object { $_.FullName -match 'x64' } |
-                  Sort-Object FullName -Descending |
-                  Select-Object -First 1 -ExpandProperty FullName
-              }
-            }
-          }
-          if ($fxc) {
-            Write-Host "fxc.exe: $fxc"
-            "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          }
-          else {
-            Write-Warning "fxc.exe not found. gpui will look for it itself; the release build needs it."
-          }
+      - name: Locate fxc.exe
+        uses: ./.github/actions/locate-fxc
 
       - name: Check
         run: cargo check --all-targets
@@ -91,3 +62,16 @@ jobs:
       # shaders, so it is checked here rather than only on a tag.
       - name: Check release profile
         run: cargo check --release
+
+  # Not a check: this keeps cargo-packager in the cache for `release.yml`, which
+  # can only read caches made on main. Pull requests have no use for it.
+  packager:
+    name: Cache cargo-packager
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cargo-packager
+        uses: ./.github/actions/cargo-packager
