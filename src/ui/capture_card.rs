@@ -89,7 +89,7 @@ pub struct Row {
 /// values are formatted through [`crate::format`] so they match the old
 /// deck's strings.
 pub fn telemetry(stats: &EngineStats) -> Vec<Row> {
-    let mut rows = Vec::with_capacity(9);
+    let mut rows = Vec::with_capacity(10);
 
     rows.push(Row {
         label: "ENCODER",
@@ -111,8 +111,16 @@ pub fn telemetry(stats: &EngineStats) -> Vec<Row> {
 
     rows.push(Row {
         label: "CAPTURE",
-        value: format!("{:.0} / {} fps", stats.capture_fps, stats.target_fps),
-        warn: stats.capture_fps + 1.0 < stats.target_fps as f32,
+        value: format!("{:.0} / {} fps", stats.frames.recorded_fps, stats.target_fps),
+        warn: stats.frames.recorded_fps + 1.0 < stats.target_fps as f32,
+    });
+
+    // The rest repeat the last picture. That is normal on a still screen, so it
+    // is never a warning.
+    rows.push(Row {
+        label: "NEW FRAMES",
+        value: format!("{:.0} fps", stats.frames.new_fps),
+        warn: false,
     });
 
     rows.push(Row {
@@ -141,16 +149,18 @@ pub fn telemetry(stats: &EngineStats) -> Vec<Row> {
         warn: false,
     });
 
+    let encode = stats.frames.encode_ms;
     rows.push(Row {
         label: "ENCODE",
-        value: format!("{:.1} ms", stats.encode_ms_avg),
-        warn: stats.encode_ms_avg > 16.0,
+        value: format!("{:.1} ms · p99 {:.1}", encode.p50, encode.p99),
+        // More than one frame in 20 takes longer than there is time for.
+        warn: encode.p95 > 1000.0 / stats.target_fps.max(1) as f32,
     });
 
     rows.push(Row {
         label: "DROPPED",
-        value: stats.dropped_frames.to_string(),
-        warn: stats.dropped_frames > 0,
+        value: stats.frames.dropped.to_string(),
+        warn: stats.frames.dropped > 0,
     });
 
     // Audio gets one row that names the failure rather than a raw flag, because
@@ -371,6 +381,7 @@ impl Deck {
 mod tests {
     use super::*;
     use crate::media::recorder::EncoderInfo;
+    use crate::media::telemetry::{FrameStats, Percentiles};
 
     fn idle() -> EngineStats {
         EngineStats {
@@ -381,15 +392,13 @@ mod tests {
             height: 0,
             target_fps: 60,
             bitrate_kbps: 0,
-            capture_fps: 0.0,
+            frames: FrameStats::default(),
             buffer_seconds: 60,
             buffered_seconds: 0.0,
             ring_bytes: 0,
             ring_frames: 0,
             process_rss_bytes: 17 * 1024 * 1024,
-            encode_ms_avg: 0.0,
-            gpu_submit_ms_avg: 0.0,
-            dropped_frames: 0,
+            process_private_bytes: 0,
             device_resets: 0,
             audio_system: true,
             audio_mic: false,
@@ -407,7 +416,8 @@ mod tests {
         s.width = 2560;
         s.height = 1440;
         s.bitrate_kbps = 12_000;
-        s.capture_fps = 59.8;
+        s.frames.recorded_fps = 59.8;
+        s.frames.new_fps = 20.0;
         s.buffered_seconds = 30.0;
         s
     }
@@ -479,12 +489,14 @@ mod tests {
         assert_eq!(get("RING").value, "0:30 / 60s");
         assert_eq!(get("MEMORY").value, "17.0 MB");
         assert!(!get("CAPTURE").warn, "59.8 fps is close enough to 60");
+        assert_eq!(get("NEW FRAMES").value, "20 fps");
+        assert!(!get("NEW FRAMES").warn, "a slow game is not our problem");
     }
 
     #[test]
     fn a_dropped_frame_is_flagged() {
         let mut s = armed();
-        s.dropped_frames = 3;
+        s.frames.dropped = 3;
         let dropped = telemetry(&s)
             .into_iter()
             .find(|r| r.label == "DROPPED")
@@ -496,13 +508,23 @@ mod tests {
     #[test]
     fn a_slow_encode_is_flagged() {
         let mut s = armed();
-        s.encode_ms_avg = 22.5;
-        let encode = telemetry(&s)
-            .into_iter()
-            .find(|r| r.label == "ENCODE")
-            .unwrap();
-        assert!(encode.warn);
-        assert_eq!(encode.value, "22.5 ms");
+        let encode = |s: &EngineStats| {
+            telemetry(s)
+                .into_iter()
+                .find(|r| r.label == "ENCODE")
+                .unwrap()
+        };
+        s.frames.encode_ms = Percentiles {
+            p50: 2.1,
+            p95: 9.0,
+            p99: 22.5,
+        };
+        assert_eq!(encode(&s).value, "2.1 ms · p99 22.5");
+        assert!(!encode(&s).warn, "one slow frame in a hundred is fine");
+
+        // The same times are too slow once there is less time per frame.
+        s.target_fps = 144;
+        assert!(encode(&s).warn);
     }
 
     #[test]

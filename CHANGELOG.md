@@ -63,6 +63,13 @@ IPC layer are gone.
 - **New app icon.** A record button with a clipped progress ring replaces the
   neon play triangle in the executable, tray and installers. The source artwork
   is `icons/app_icon.jpeg`; the PNG, ICO and ICNS files next to it are generated from it.
+- **The deck's numbers can be trusted.** A frame the encoder turned away used to
+  count as recorded; it now shows under DROPPED. CAPTURE includes repeats of a still
+  screen, so the new row NEW FRAMES says how many frames per second showed something
+  new. ENCODE is the median and the 99th percentile of the last few hundred frames,
+  where an average since arming hid stutter. The log says how long each part of a
+  save took, and with `RUST_LOG=yascreenclipper=debug` it gets a summary every
+  minute while armed.
 
 ### Fixed
 
@@ -193,6 +200,23 @@ IPC layer are gone.
   it used to stay in memory and could be saved later.
 - **A failed save no longer leaves the deck on SAVING**, and stopping the buffer
   during a save no longer shows it as armed afterwards.
+- **Recording no longer leaks graphics memory.** Every recorded frame left a small
+  graphics object behind, 216,000 an hour at 60 fps, and those kept old textures in
+  memory after a resolution change or a lost device.
+- **Recording can't get stuck waiting for the encoder.** On a busy PC the capture
+  thread could wait for a signal it had already received. Recording then stopped,
+  and so did disarming. It now waits two frames at most, and a frame that isn't
+  taken in that time counts as dropped.
+- **Two frames can't mix in the recording.** The encoder could still be reading a
+  frame while the next one was written over it. A frame now stays untouched until
+  the encoder has released it. A still screen is no longer converted again for every
+  frame, which leaves more of the GPU to the game.
+- **Choosing what is already selected no longer empties the buffer.** Clicking the
+  current FPS, codec or another encoder setting restarted the encoder all the same.
+  It now restarts only when something really changes.
+- **Changing the bitrate restarts the encoder once.** Typing `30000` started it at
+  3000 kbps on the way, and every click on − or + restarted it. The new value is
+  now applied when it has stayed the same for a moment, or when you leave the field.
 
 ### Deferred (documented regressions, tracked for follow-ups)
 

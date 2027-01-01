@@ -50,6 +50,7 @@ cargo packager --release
 - Release: run `release.yml` from the Actions tab and pick major, minor or patch. It runs the tests and builds the bumped version in parallel jobs, and commits, tags and publishes only if both succeed. Don't bump the version or push tags by hand. Installer names and `latest.json` derive from the manifest version.
 - `build.rs` embeds the icon via `rc.exe` (missing compiler is only a warning), delay-loads Media Foundation, and must **not** add a second manifest (causes `CVT1100: duplicate resource`; gpui already embeds one).
 - Windows FFI splits crate versions: the engine pins `windows 0.58`, UI/tray pull `windows-sys 0.61`. `platform/win32.rs` passes HWNDs as `isize`; don't hand typed HWNDs across that boundary.
+- The encoder goes on reading a texture after `ProcessInput` returns. Write only to a `Picture` that `is_free()`, and make its samples with `Picture::sample`, which tracks when they are released. `media/encoder_events.rs` (what an async encoder has asked for) and `media/telemetry.rs` (frame counts and percentiles) are pure; test there.
 - Logging uses `RUST_LOG` via `env_logger`, defaulting to `yascreenclipper=info,warn`. Release builds are `windows_subsystem = "windows"` (no console), so `src/logging.rs` writes to `%APPDATA%\YAScreenClipper\yascreenclipper.log` there, panics included.
 - The Run key starts the app with `--hidden` (`platform/autostart.rs`). A window opened that way must be shown the first time through GPUI, see `MainWindow::never_shown` in `runtime/driver.rs`.
 

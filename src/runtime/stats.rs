@@ -20,7 +20,7 @@ use crate::state::AppState;
 pub const TICK: Duration = Duration::from_millis(250);
 
 /// Reads a stats snapshot. Cheap (all atomics) but still done off the UI thread
-/// so a slow `process_rss_bytes` syscall can never hitch a frame.
+/// so a slow memory query can never hitch a frame.
 pub fn read_stats(state: &AppState) -> crate::media::recorder::EngineStats {
     state.engine_stats()
 }

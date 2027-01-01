@@ -319,7 +319,7 @@ impl Controller {
 
     /// Applies a patch, all-or-nothing: see [`AppState::update_settings`].
     pub fn change_settings(&mut self, patch: SettingsPatch) -> Vec<Effect> {
-        let affects_encoder = patch.affects_encoder();
+        let before = self.state.effective_config();
         let topmost = patch.always_on_top;
 
         let result =
@@ -334,7 +334,9 @@ impl Controller {
         }
 
         let mut effects: Vec<Effect> = topmost.map(Effect::SetTopmost).into_iter().collect();
-        if !affects_encoder {
+        // Compared, not read off the patch: choosing what is already selected
+        // must not empty the buffer.
+        if !before.needs_restart(&self.state.effective_config()) {
             self.info("Settings saved", "Applied immediately.");
         } else if self.snapshot.busy {
             self.restart_wanted = true;
@@ -744,6 +746,7 @@ mod tests {
                 duration_seconds: 65.0,
                 size_bytes: 2 * 1024 * 1024,
                 flush_ms: 12.0,
+                timing: Default::default(),
                 width: 0,
                 height: 0,
                 fps: 60,
@@ -881,6 +884,90 @@ mod tests {
         assert!(c.change_settings(bitrate(6_000)).is_empty());
         c.state.engine.pretend_running(true);
         assert_eq!(job(c.armed_with(false, Ok(()))), Work::Restart);
+    }
+
+    #[test]
+    fn choosing_what_is_already_selected_restarts_nothing() {
+        let mut c = armed("unchanged");
+        let now = c.snapshot.settings.clone();
+        let patches = [
+            SettingsPatch {
+                target_fps: Some(now.target_fps),
+                ..Default::default()
+            },
+            SettingsPatch {
+                codec: Some(now.codec),
+                ..Default::default()
+            },
+            bitrate(now.bitrate_kbps),
+            SettingsPatch {
+                rate_control: Some(now.rate_control),
+                ..Default::default()
+            },
+            SettingsPatch {
+                gop_seconds: Some(now.gop_seconds),
+                ..Default::default()
+            },
+            SettingsPatch {
+                quality_level: Some(now.quality_level),
+                ..Default::default()
+            },
+            SettingsPatch {
+                monitor_index: Some(now.monitor_index),
+                ..Default::default()
+            },
+            SettingsPatch {
+                capture_system_audio: Some(now.capture_system_audio),
+                ..Default::default()
+            },
+            SettingsPatch {
+                capture_microphone: Some(now.capture_microphone),
+                ..Default::default()
+            },
+        ];
+        for patch in patches {
+            let what = format!("{patch:?}");
+            assert!(c.change_settings(patch).is_empty(), "{what}");
+            assert_eq!(body(&c), "Applied immediately.", "{what}");
+            assert!(!c.snapshot.busy, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_live_change_beside_an_unchanged_encoder_setting_restarts_nothing() {
+        let mut c = armed("live-beside");
+        let patch = SettingsPatch {
+            target_fps: Some(c.snapshot.settings.target_fps),
+            buffer_seconds: Some(30),
+            game_volume: Some(50),
+            ..Default::default()
+        };
+        assert!(c.change_settings(patch).is_empty());
+        assert_eq!(body(&c), "Applied immediately.");
+        assert_eq!(c.snapshot.settings.buffer_seconds, 30);
+    }
+
+    #[test]
+    fn an_unchanged_value_during_an_operation_leaves_nothing_to_restart() {
+        let mut c = armed("unchanged-busy");
+        let save = job(c.handle(Intent::SaveReplay));
+        let current = c.snapshot.settings.bitrate_kbps;
+        assert!(c.change_settings(bitrate(current)).is_empty());
+        assert_eq!(body(&c), "Applied immediately.");
+        let effects = c.saved(save, false, Ok(()));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Run(_))));
+        assert!(!c.snapshot.busy);
+    }
+
+    #[test]
+    fn a_settled_bitrate_restarts_the_encoder_once() {
+        let mut c = armed("settled");
+        // The deck sends one patch for a whole burst of typing or stepping.
+        assert_eq!(job(c.change_settings(bitrate(30_000))), Work::Restart);
+        assert!(c.restarted(Ok(())).is_empty());
+        // Sending the same value again is not another one.
+        assert!(c.change_settings(bitrate(30_000)).is_empty());
+        assert!(!c.snapshot.busy);
     }
 
     #[test]

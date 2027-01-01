@@ -114,8 +114,9 @@ impl AppState {
     ///
     /// Arm, restart, settings changes and ECO all go through this, so none of
     /// them can undo another. Pass it to the engine as a closure, never as a
-    /// value: the engine calls it once it is that request's turn.
-    fn effective_config(&self) -> RecorderConfig {
+    /// value: the engine calls it once it is that request's turn. Reading it to
+    /// compare before and after a change is fine.
+    pub(crate) fn effective_config(&self) -> RecorderConfig {
         crate::policy::eco::effective_config(
             &self.settings.read(),
             self.eco_active.load(Ordering::Acquire),
@@ -163,9 +164,9 @@ impl AppState {
     /// fps, bitrate, codec, rate control, GOP, monitor and audio source are
     /// baked into the MFT when the engine starts, so a settings edit can only
     /// take effect by rebuilding it. The engine serialises back-to-back
-    /// requests (typing a bitrate fires one patch per accepted value) and reads
-    /// the settings when each one's turn comes, so the last always ends with an
-    /// encoder built from the newest settings. Does nothing once disarmed.
+    /// requests and reads the settings when each one's turn comes, so the last
+    /// always ends with an encoder built from the newest settings. Does nothing
+    /// once disarmed.
     ///
     /// Blocking (encoder init takes 100-400 ms). Call via `background_spawn`.
     pub fn restart_replay_buffer(&self) -> Result<EngineStats, String> {
@@ -238,11 +239,15 @@ impl AppState {
 
         let clip = self.engine.flush_to_disk(max_seconds)?;
         log::info!(
-            "[yascreenclipper] saved {} ({:.1}s, {:.1} MB) in {:.1} ms",
+            "[yascreenclipper] saved {} ({:.1}s, {:.1} MB) in {:.1} ms \
+             (snapshot {:.1}, write {:.1}, finalise {:.1})",
             clip.file_name,
             clip.duration_seconds,
             clip.size_bytes as f32 / 1_048_576.0,
-            clip.flush_ms
+            clip.flush_ms,
+            clip.timing.snapshot,
+            clip.timing.write,
+            clip.timing.finalize
         );
         Ok(clip)
     }
@@ -460,7 +465,7 @@ impl AppState {
         SystemReport {
             os: std::env::consts::OS.to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            process_rss_bytes: crate::media::recorder::process_rss_bytes(),
+            process_rss_bytes: crate::media::recorder::process_memory().working_set,
             output_dir: self.settings.read().output_dir.clone(),
             monitors: enumerate_monitors(),
         }
@@ -561,27 +566,6 @@ pub struct SettingsPatch {
     pub eco_ram_free_gbs: Option<u32>,
     /// Replaces the whole list.
     pub game_overrides: Option<Vec<GameOverride>>,
-}
-
-impl SettingsPatch {
-    /// Fields that are baked into the capture/encode pipeline when
-    /// [`CaptureEngine::start`] runs. A patch touching any of them only takes
-    /// effect after the engine is restarted; the deck does that automatically
-    /// while armed.
-    ///
-    /// Everything else (buffer window, volumes, topmost, privacy, output
-    /// folder) applies live, see [`AppState::update_settings`].
-    pub fn affects_encoder(&self) -> bool {
-        self.target_fps.is_some()
-            || self.bitrate_kbps.is_some()
-            || self.codec.is_some()
-            || self.rate_control.is_some()
-            || self.gop_seconds.is_some()
-            || self.quality_level.is_some()
-            || self.monitor_index.is_some()
-            || self.capture_system_audio.is_some()
-            || self.capture_microphone.is_some()
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1040,66 +1024,6 @@ pub(crate) mod tests {
         assert_eq!(s.mic_volume, 100);
         assert_eq!(s.eco_battery_threshold_pct, 5);
         assert_eq!(s.eco_ram_free_gbs, 32);
-    }
-
-    #[test]
-    fn only_engine_baked_fields_require_a_restart() {
-        // Every field the MFT/capture stack reads at `CaptureEngine::start`.
-        for patch in [
-            SettingsPatch {
-                target_fps: Some(120),
-                ..Default::default()
-            },
-            SettingsPatch {
-                bitrate_kbps: Some(20_000),
-                ..Default::default()
-            },
-            SettingsPatch {
-                codec: Some(Codec::Hevc),
-                ..Default::default()
-            },
-            SettingsPatch {
-                rate_control: Some(RateControl::Vbr),
-                ..Default::default()
-            },
-            SettingsPatch {
-                gop_seconds: Some(2),
-                ..Default::default()
-            },
-            SettingsPatch {
-                quality_level: Some(90),
-                ..Default::default()
-            },
-            SettingsPatch {
-                monitor_index: Some(1),
-                ..Default::default()
-            },
-            SettingsPatch {
-                capture_system_audio: Some(false),
-                ..Default::default()
-            },
-            SettingsPatch {
-                capture_microphone: Some(true),
-                ..Default::default()
-            },
-        ] {
-            assert!(
-                patch.affects_encoder(),
-                "{patch:?} must restart the encoder"
-            );
-        }
-
-        // These all apply live.
-        let live = SettingsPatch {
-            buffer_seconds: Some(30),
-            game_volume: Some(50),
-            mic_volume: Some(50),
-            always_on_top: Some(true),
-            privacy_pause_when_unfocused: Some(true),
-            output_dir: Some("C:\\clips".into()),
-            ..Default::default()
-        };
-        assert!(!live.affects_encoder());
     }
 
     #[test]

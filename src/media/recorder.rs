@@ -34,14 +34,16 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use super::encoder_events::{EncoderEvent, EventLedger, Next};
 use super::ring::{EncodedPacket, RollingRingBuffer, TrackKind};
+use super::telemetry::{FrameStats, FrameTelemetry};
 
 // ---------------------------------------------------------------------------
 // Public data model (mirrored 1:1 by `src/lib/types.ts` on the frontend)
@@ -220,6 +222,43 @@ impl Default for RecorderConfig {
     }
 }
 
+impl RecorderConfig {
+    /// Whether going from `self` to `next` takes an encoder restart, which
+    /// empties the replay buffer. The other fields apply to a running engine.
+    pub fn needs_restart(&self, next: &RecorderConfig) -> bool {
+        // No `..`: a new field has to be put on one side or the other.
+        let Self {
+            buffer_seconds: _,
+            target_fps,
+            width,
+            height,
+            bitrate_kbps,
+            codec,
+            rate_control,
+            gop_seconds,
+            quality_level,
+            monitor_index,
+            capture_system_audio,
+            capture_microphone,
+            game_volume: _,
+            mic_volume: _,
+            output_dir: _,
+            output_subfolder: _,
+        } = self;
+        *target_fps != next.target_fps
+            || *width != next.width
+            || *height != next.height
+            || *bitrate_kbps != next.bitrate_kbps
+            || *codec != next.codec
+            || *rate_control != next.rate_control
+            || *gop_seconds != next.gop_seconds
+            || *quality_level != next.quality_level
+            || *monitor_index != next.monitor_index
+            || *capture_system_audio != next.capture_system_audio
+            || *capture_microphone != next.capture_microphone
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineState {
@@ -242,15 +281,16 @@ pub struct EngineStats {
     pub target_fps: u32,
     /// Configured encode bitrate (kbps) — shown on the HUD / deck.
     pub bitrate_kbps: u32,
-    pub capture_fps: f32,
+    /// What happened to the frames since the engine was armed.
+    pub frames: FrameStats,
     pub buffer_seconds: u32,
     pub buffered_seconds: f32,
     pub ring_bytes: u64,
     pub ring_frames: u32,
     pub process_rss_bytes: u64,
-    pub encode_ms_avg: f32,
-    pub gpu_submit_ms_avg: f32,
-    pub dropped_frames: u64,
+    /// Memory only this process uses, paged out or not. Windows can trim the
+    /// working set, so this is the one that shows a leak.
+    pub process_private_bytes: u64,
     pub device_resets: u32,
     pub audio_system: bool,
     pub audio_mic: bool,
@@ -273,10 +313,22 @@ pub struct ClipWriteResult {
     pub duration_seconds: f32,
     pub size_bytes: u64,
     pub flush_ms: f32,
+    pub timing: FlushTiming,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub has_audio: bool,
+}
+
+/// Where the time of a save went, in milliseconds.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct FlushTiming {
+    /// Copying the packet list, which holds up the capture thread.
+    pub snapshot: f32,
+    /// Creating the file and handing over every packet.
+    pub write: f32,
+    /// Waiting for Media Foundation to finish the file.
+    pub finalize: f32,
 }
 
 /// Anything that can go wrong in the engine. Converted to a plain `String` at
@@ -328,17 +380,13 @@ struct SharedState {
     /// Set for the duration of a save, see [`FlushFlag`].
     flushing: AtomicBool,
     generation: Arc<AtomicU32>,
-    dropped_frames: AtomicU64,
+    frames: Mutex<FrameTelemetry>,
     device_resets: AtomicU32,
-    frames_encoded: AtomicU64,
-    encode_ns_total: AtomicU64,
-    submit_ns_total: AtomicU64,
     started_at: Mutex<Option<Instant>>,
     state: RwLock<EngineState>,
     last_error: RwLock<Option<String>>,
     encoder: RwLock<EncoderInfo>,
     dimensions: RwLock<(u32, u32)>,
-    capture_fps: RwLock<f32>,
     audio_drift_ms: RwLock<f32>,
     /// Shared with the audio thread, hence the `Arc`.
     ring: Arc<Mutex<RollingRingBuffer>>,
@@ -355,17 +403,13 @@ impl SharedState {
             privacy_gate: AtomicBool::new(false),
             flushing: AtomicBool::new(false),
             generation: Arc::new(AtomicU32::new(1)),
-            dropped_frames: AtomicU64::new(0),
+            frames: Mutex::new(FrameTelemetry::new(Instant::now())),
             device_resets: AtomicU32::new(0),
-            frames_encoded: AtomicU64::new(0),
-            encode_ns_total: AtomicU64::new(0),
-            submit_ns_total: AtomicU64::new(0),
             started_at: Mutex::new(None),
             state: RwLock::new(EngineState::Idle),
             last_error: RwLock::new(None),
             encoder: RwLock::new(EncoderInfo::default()),
             dimensions: RwLock::new((0, 0)),
-            capture_fps: RwLock::new(0.0),
             audio_drift_ms: RwLock::new(0.0),
             ring: Arc::new(Mutex::new(RollingRingBuffer::new(
                 cfg.buffer_seconds,
@@ -410,6 +454,13 @@ impl SharedState {
             .store(if freq == 0 { 10_000_000 } else { freq }, Ordering::Release);
     }
 
+    /// Copies the samples first, so that sorting them never holds up the
+    /// capture thread.
+    fn frame_stats(&self) -> FrameStats {
+        let frames = self.frames.lock().clone();
+        frames.stats()
+    }
+
     /// "Now" on the clock that stamps packets.
     fn now_hns(&self) -> i64 {
         win::QpcClock::from_shared(
@@ -425,6 +476,10 @@ impl SharedState {
         *self.last_error.write() = Some(msg);
         self.set_state(EngineState::Error);
     }
+}
+
+fn elapsed_ms(since: Instant) -> f32 {
+    since.elapsed().as_secs_f32() * 1000.0
 }
 
 pub fn default_output_dir() -> PathBuf {
@@ -549,8 +604,9 @@ impl CaptureEngine {
 
     pub fn stats(&self) -> EngineStats {
         let cfg = self.config.read().clone();
+        let frames = self.shared.frame_stats();
+        let memory = process_memory();
         let ring = self.shared.ring.lock();
-        let frames = self.shared.frames_encoded.load(Ordering::Relaxed).max(1);
         let (w, h) = *self.shared.dimensions.read();
 
         EngineStats {
@@ -561,19 +617,13 @@ impl CaptureEngine {
             height: h,
             target_fps: cfg.target_fps,
             bitrate_kbps: cfg.bitrate_kbps,
-            capture_fps: *self.shared.capture_fps.read(),
+            frames,
             buffer_seconds: cfg.buffer_seconds,
             buffered_seconds: ring.span_seconds(),
             ring_bytes: ring.bytes() as u64,
             ring_frames: ring.video_frames() as u32,
-            process_rss_bytes: process_rss_bytes(),
-            encode_ms_avg: (self.shared.encode_ns_total.load(Ordering::Relaxed) as f64
-                / frames as f64
-                / 1.0e6) as f32,
-            gpu_submit_ms_avg: (self.shared.submit_ns_total.load(Ordering::Relaxed) as f64
-                / frames as f64
-                / 1.0e6) as f32,
-            dropped_frames: self.shared.dropped_frames.load(Ordering::Relaxed),
+            process_rss_bytes: memory.working_set,
+            process_private_bytes: memory.private,
             device_resets: self.shared.device_resets.load(Ordering::Relaxed),
             audio_system: cfg.capture_system_audio,
             audio_mic: cfg.capture_microphone,
@@ -668,10 +718,7 @@ impl CaptureEngine {
         *self.shared.last_error.write() = None;
         self.shared.stop_requested.store(false, Ordering::Release);
         self.shared.running.store(true, Ordering::Release);
-        self.shared.frames_encoded.store(0, Ordering::Relaxed);
-        self.shared.encode_ns_total.store(0, Ordering::Relaxed);
-        self.shared.submit_ns_total.store(0, Ordering::Relaxed);
-        self.shared.dropped_frames.store(0, Ordering::Relaxed);
+        *self.shared.frames.lock() = FrameTelemetry::new(Instant::now());
         *self.shared.started_at.lock() = Some(Instant::now());
         self.shared.set_state(EngineState::Starting);
 
@@ -831,6 +878,7 @@ impl CaptureEngine {
             ring.snapshot(max_seconds)
         };
         // ----------------------------------------------------------------
+        let snapshot = elapsed_ms(t0);
 
         let header = self
             .video_format
@@ -853,7 +901,10 @@ impl CaptureEngine {
         };
 
         let has_audio = !audio.is_empty();
-        mux_packets_to_mp4(&path, &header, &video, &audio)?;
+        let timing = FlushTiming {
+            snapshot,
+            ..mux_packets_to_mp4(&path, &header, &video, &audio)?
+        };
 
         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
@@ -862,7 +913,8 @@ impl CaptureEngine {
             file_name,
             duration_seconds: duration_hns as f32 / HNS_PER_SECOND as f32,
             size_bytes,
-            flush_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            flush_ms: elapsed_ms(t0),
+            timing,
             width: header.width,
             height: header.height,
             fps: cfg.target_fps,
@@ -891,8 +943,9 @@ impl Drop for CaptureEngine {
 
 mod win {
     use super::*;
+    use std::mem::ManuallyDrop;
     use windows::core::{Interface, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{HANDLE, HMODULE, TRUE};
+    use windows::Win32::Foundation::{E_NOTIMPL, HANDLE, HMODULE, TRUE};
     use windows::Win32::Graphics::Direct3D::{
         D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -902,7 +955,9 @@ mod win {
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::System::Performance::QueryPerformanceCounter;
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
@@ -1119,14 +1174,139 @@ mod win {
         }
     }
 
+    // ------------------------------------------------- what the encoder reads
+    /// The most NV12 textures one converter makes. Most encoders hold one or two
+    /// frames; one that holds this many has fallen behind, and more textures
+    /// would only add delay.
+    const MAX_PICTURES: usize = 8;
+
+    /// A converted frame.
+    ///
+    /// Encoders go on reading a texture after `ProcessInput` has returned, so it
+    /// must not be written to again before they have released every sample made
+    /// from it.
+    pub(super) struct Picture {
+        texture: ID3D11Texture2D,
+        view: ID3D11VideoProcessorOutputView,
+        /// Samples the encoder still holds.
+        in_use: Arc<AtomicU32>,
+    }
+
+    impl Picture {
+        fn new(
+            device: &ID3D11Device,
+            vdevice: &ID3D11VideoDevice,
+            enumerator: &ID3D11VideoProcessorEnumerator,
+            width: u32,
+            height: u32,
+        ) -> RResult<Self> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            let mut view: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+                    .map_err(hr)?;
+                let texture =
+                    texture.ok_or_else(|| RecorderError::Other("no nv12 texture".into()))?;
+                vdevice
+                    .CreateVideoProcessorOutputView(
+                        &texture,
+                        enumerator,
+                        &view_desc,
+                        Some(&mut view),
+                    )
+                    .map_err(hr)?;
+                Ok(Self {
+                    texture,
+                    view: view.ok_or_else(|| RecorderError::Other("no vp output view".into()))?,
+                    in_use: Arc::new(AtomicU32::new(0)),
+                })
+            }
+        }
+
+        fn is_free(&self) -> bool {
+            self.in_use.load(Ordering::Acquire) == 0
+        }
+
+        /// A sample that keeps this picture from being overwritten for as long
+        /// as anyone holds it.
+        fn sample(&self) -> RResult<IMFSample> {
+            let sample = tracked_sample(&self.in_use)?;
+            unsafe {
+                let buffer =
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.texture, 0, false)
+                        .map_err(hr)?;
+                // 2D buffers report their length lazily; the MFT needs it set.
+                if let Ok(b2d) = buffer.cast::<IMF2DBuffer>() {
+                    if let Ok(len) = b2d.GetContiguousLength() {
+                        let _ = buffer.SetCurrentLength(len);
+                    }
+                }
+                sample.AddBuffer(&buffer).map_err(hr)?;
+                Ok(sample)
+            }
+        }
+    }
+
+    /// An empty sample that counts in `in_use` until its last reference is gone.
+    pub(super) fn tracked_sample(in_use: &Arc<AtomicU32>) -> RResult<IMFSample> {
+        unsafe {
+            let sample = MFCreateTrackedSample().map_err(hr)?;
+            in_use.fetch_add(1, Ordering::AcqRel);
+            let released: IMFAsyncCallback = SampleReleased(Arc::clone(in_use)).into();
+            if let Err(e) = sample.SetAllocator(&released, None::<&windows::core::IUnknown>) {
+                in_use.fetch_sub(1, Ordering::AcqRel);
+                return Err(hr(e));
+            }
+            sample.cast().map_err(hr)
+        }
+    }
+
+    /// Media Foundation calls this once the last reference to a tracked sample
+    /// is gone, on whichever thread that happens.
+    #[windows::core::implement(IMFAsyncCallback)]
+    struct SampleReleased(Arc<AtomicU32>);
+
+    impl IMFAsyncCallback_Impl for SampleReleased_Impl {
+        fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Invoke(&self, _result: Option<&IMFAsyncResult>) -> windows::core::Result<()> {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
     // --------------------------------------------- BGRA ➜ NV12 on the GPU
     pub(super) struct ColorConverter {
+        device: ID3D11Device,
         vdevice: ID3D11VideoDevice,
         vcontext: ID3D11VideoContext,
         processor: ID3D11VideoProcessor,
         enumerator: ID3D11VideoProcessorEnumerator,
-        pub nv12: ID3D11Texture2D,
-        out_view: ID3D11VideoProcessorOutputView,
+        /// Made as the encoder needs them, up to [`MAX_PICTURES`].
+        pictures: Vec<Picture>,
+        /// The one converted last.
+        latest: Option<usize>,
         /// Set when the surface format cannot be read by the processor and has
         /// to be copied to BGRA8 first.
         pre: Option<FloatToBgra>,
@@ -1217,44 +1397,17 @@ mod win {
                     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 );
 
-                let nv12_desc = D3D11_TEXTURE2D_DESC {
-                    Width: dst_w,
-                    Height: dst_h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut nv12: Option<ID3D11Texture2D> = None;
-                device
-                    .CreateTexture2D(&nv12_desc, None, Some(&mut nv12))
-                    .map_err(hr)?;
-                let nv12 = nv12.ok_or_else(|| RecorderError::Other("no nv12 texture".into()))?;
-
-                let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                    },
-                };
-                let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-                vdevice
-                    .CreateVideoProcessorOutputView(&nv12, &enumerator, &ovd, Some(&mut out_view))
-                    .map_err(hr)?;
-                let out_view =
-                    out_view.ok_or_else(|| RecorderError::Other("no vp output view".into()))?;
+                // Made here so that a GPU that cannot do it fails right away.
+                let first = Picture::new(device, &vdevice, &enumerator, dst_w, dst_h)?;
 
                 Ok(Self {
+                    device: device.clone(),
                     vdevice,
                     vcontext,
                     processor,
                     enumerator,
-                    nv12,
-                    out_view,
+                    pictures: vec![first],
+                    latest: None,
                     pre,
                     src_w,
                     src_h,
@@ -1274,8 +1427,44 @@ mod win {
                 && same_surface_format(d.Format, self.src_format)
         }
 
+        /// Whether there is a texture to convert into. If not, the encoder is
+        /// still reading all of them.
+        pub fn can_convert(&self) -> bool {
+            self.pictures.len() < MAX_PICTURES || self.pictures.iter().any(Picture::is_free)
+        }
+
+        /// The last converted picture. Submitting it again is fine: the encoder
+        /// only reads it.
+        pub fn latest(&self) -> Option<&Picture> {
+            self.pictures.get(self.latest?)
+        }
+
+        /// Makes [`Self::latest`] wait for the next conversion.
+        pub fn forget_latest(&mut self) {
+            self.latest = None;
+        }
+
+        fn free_picture(&mut self) -> RResult<usize> {
+            if let Some(free) = self.pictures.iter().position(Picture::is_free) {
+                return Ok(free);
+            }
+            self.pictures.push(Picture::new(
+                &self.device,
+                &self.vdevice,
+                &self.enumerator,
+                self.dst_w,
+                self.dst_h,
+            )?);
+            log::debug!(
+                "[yascreenclipper] the encoder holds several frames; using {} textures",
+                self.pictures.len()
+            );
+            Ok(self.pictures.len() - 1)
+        }
+
         /// One `VideoProcessorBlt` = colour convert + scale + (optional) crop.
-        pub fn convert(&self, src: &ID3D11Texture2D) -> RResult<()> {
+        /// The result is [`Self::latest`]. Check [`Self::can_convert`] first.
+        pub fn convert(&mut self, src: &ID3D11Texture2D) -> RResult<()> {
             unsafe {
                 let mut src_desc = D3D11_TEXTURE2D_DESC::default();
                 src.GetDesc(&mut src_desc);
@@ -1296,6 +1485,8 @@ mod win {
                         src_desc.Format
                     )));
                 }
+
+                let target = self.free_picture()?;
 
                 let input: &ID3D11Texture2D = match &self.pre {
                     Some(pre) => {
@@ -1322,30 +1513,40 @@ mod win {
                 let in_view =
                     in_view.ok_or_else(|| RecorderError::Other("no vp input view".into()))?;
 
-                let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: TRUE,
                     OutputIndex: 0,
                     InputFrameOrField: 0,
                     PastFrames: 0,
                     FutureFrames: 0,
-                    pInputSurface: std::mem::ManuallyDrop::new(Some(in_view.clone())),
+                    pInputSurface: ManuallyDrop::new(Some(in_view)),
                     ..Default::default()
-                };
+                }];
 
-                self.vcontext
-                    .VideoProcessorBlt(&self.processor, &self.out_view, 0, &[stream])
-                    .map_err(|e| {
-                        RecorderError::Win(format!(
-                            "{} (0x{:08X}) [{}x{} {:?} -> {}x{} NV12]",
-                            e.message(),
-                            e.code().0 as u32,
-                            src_desc.Width,
-                            src_desc.Height,
-                            src_desc.Format,
-                            self.dst_w,
-                            self.dst_h
-                        ))
-                    })
+                let converted = self.vcontext.VideoProcessorBlt(
+                    &self.processor,
+                    &self.pictures[target].view,
+                    0,
+                    &streams,
+                );
+                // The struct does not release the view by itself, and a view
+                // left behind keeps its texture alive.
+                ManuallyDrop::drop(&mut streams[0].pInputSurface);
+
+                converted.map_err(|e| {
+                    RecorderError::Win(format!(
+                        "{} (0x{:08X}) [{}x{} {:?} -> {}x{} NV12]",
+                        e.message(),
+                        e.code().0 as u32,
+                        src_desc.Width,
+                        src_desc.Height,
+                        src_desc.Format,
+                        self.dst_w,
+                        self.dst_h
+                    ))
+                })?;
+                self.latest = Some(target);
+                Ok(())
             }
         }
     }
@@ -1590,13 +1791,13 @@ float4 PSMain(VSOut i) : SV_Target {
     // ------------------------------------------------ hardware H.264 MFT
     pub(super) struct HardwareEncoder {
         transform: IMFTransform,
+        /// Set for asynchronous encoders, which every hardware encoder is. They
+        /// say when they want a frame and when they have a packet.
         events: Option<IMFMediaEventGenerator>,
+        ledger: EventLedger,
         _dxgi_manager: IMFDXGIDeviceManager,
         pub info: EncoderInfo,
         pub header: VideoFormatHeader,
-        async_mode: bool,
-        pending_input: u32,
-        pending_output: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -1647,8 +1848,10 @@ float4 PSMain(VSOut i) : SV_Target {
 
                 let mut chosen: Option<(IMFActivate, String)> = None;
                 if count > 0 && !activates.is_null() {
-                    let slice = std::slice::from_raw_parts(activates, count as usize);
-                    for act in slice.iter().flatten() {
+                    let slice = std::slice::from_raw_parts_mut(activates, count as usize);
+                    // Taken out of the array, because freeing the array does
+                    // not release what is in it.
+                    for act in slice.iter_mut().filter_map(Option::take) {
                         let mut name = PWSTR::null();
                         let mut len = 0u32;
                         let friendly = if act
@@ -1664,7 +1867,7 @@ float4 PSMain(VSOut i) : SV_Target {
                             "Hardware Encoder".to_string()
                         };
                         if chosen.is_none() {
-                            chosen = Some((act.clone(), friendly));
+                            chosen = Some((act, friendly));
                         }
                     }
                     windows::Win32::System::Com::CoTaskMemFree(Some(
@@ -1797,7 +2000,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 }
 
                 let events: Option<IMFMediaEventGenerator> = if async_mode {
-                    transform.cast().ok()
+                    Some(transform.cast().map_err(hr)?)
                 } else {
                     None
                 };
@@ -1829,6 +2032,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 Ok(Self {
                     transform,
                     events,
+                    ledger: EventLedger::default(),
                     _dxgi_manager: manager,
                     info: EncoderInfo {
                         vendor,
@@ -1848,9 +2052,6 @@ float4 PSMain(VSOut i) : SV_Target {
                         codec: if codec == Codec::H264 { 0 } else { 1 },
                         sequence_header,
                     },
-                    async_mode,
-                    pending_input: 0,
-                    pending_output: 0,
                     width,
                     height,
                     fps,
@@ -1858,85 +2059,102 @@ float4 PSMain(VSOut i) : SV_Target {
             }
         }
 
-        /// Feeds one NV12 texture. `force_key` is used right after a device
-        /// reset so the new generation always begins with an IDR.
+        /// Offers one picture to the encoder and returns whether it took it. If
+        /// it isn't ready, waits up to `patience` for it. Packets that are
+        /// finished in the meantime go to `sink`.
+        ///
+        /// `force_key` is used right after a device reset so the new generation
+        /// always begins with an IDR.
         pub fn submit(
             &mut self,
-            texture: &ID3D11Texture2D,
+            picture: &Picture,
             pts_hns: i64,
             duration_hns: i64,
             force_key: bool,
-        ) -> RResult<()> {
+            patience: Duration,
+            sink: &mut impl FnMut(Vec<u8>, i64, i64, bool),
+        ) -> RResult<bool> {
+            if !self.wait_until_ready(patience, sink)? {
+                return Ok(false);
+            }
+            let sample = picture.sample()?;
             unsafe {
-                if self.async_mode {
-                    // Async MFTs must be driven by METransformNeedInput.
-                    self.pump_events(true)?;
-                    if self.pending_input == 0 {
-                        return Ok(()); // encoder is saturated; caller drops the frame
-                    }
-                    self.pending_input -= 1;
-                }
-
-                let buffer = MFCreateDXGISurfaceBuffer(
-                    &ID3D11Texture2D::IID,
-                    texture,
-                    0,
-                    false,
-                )
-                .map_err(hr)?;
-
-                // 2D buffers report their length lazily; the MFT needs it set.
-                if let Ok(b2d) = buffer.cast::<IMF2DBuffer>() {
-                    if let Ok(len) = b2d.GetContiguousLength() {
-                        let _ = buffer.SetCurrentLength(len);
-                    }
-                }
-
-                let sample = MFCreateSample().map_err(hr)?;
-                sample.AddBuffer(&buffer).map_err(hr)?;
                 sample.SetSampleTime(pts_hns).map_err(hr)?;
                 sample.SetSampleDuration(duration_hns).map_err(hr)?;
                 if force_key {
                     let _ = sample.SetUINT32(&MFSampleExtension_CleanPoint, 1);
                 }
 
+                self.ledger.take_input();
                 match self.transform.ProcessInput(0, &sample, 0) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(()),
+                    Ok(()) => Ok(true),
+                    Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(false),
                     Err(e) => Err(hr(e)),
                 }
             }
         }
 
-        /// Drains every ready access unit into `sink`.
-        pub fn drain(&mut self, mut sink: impl FnMut(Vec<u8>, i64, i64, bool)) -> RResult<()> {
-            unsafe {
-                if self.async_mode {
-                    // An async MFT only produces output in response to a
-                    // `METransformHaveOutput` event. Calling `ProcessOutput`
-                    // without one makes some drivers (NVENC / AMF / QSV) return
-                    // `E_UNEXPECTED`, which used to surface as
-                    // "Catastrophic failure" in the log.
-                    if self.pending_output == 0 {
-                        self.pump_events(false)?;
-                    }
-                    while self.pending_output > 0 {
-                        self.pending_output -= 1;
-                        match self.process_output(&mut sink) {
-                            Ok(true) => {}
-                            Ok(false) => break,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    return Ok(());
+        /// Whether the encoder wants a frame, waiting up to `patience` for it.
+        fn wait_until_ready(
+            &mut self,
+            patience: Duration,
+            sink: &mut impl FnMut(Vec<u8>, i64, i64, bool),
+        ) -> RResult<bool> {
+            if self.events.is_none() {
+                return Ok(true);
+            }
+            let deadline = Instant::now() + patience;
+            loop {
+                self.read_events()?;
+                match self.ledger.next_step() {
+                    Next::Submit => return Ok(true),
+                    Next::Collect => self.collect(sink)?,
+                    Next::Wait if Instant::now() >= deadline => return Ok(false),
+                    // `GetEvent` itself can only wait forever.
+                    Next::Wait => std::thread::sleep(Duration::from_millis(1)),
                 }
+            }
+        }
 
-                loop {
-                    match self.process_output(&mut sink) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(()),
-                        Err(e) => return Err(e),
+        /// Drains every ready access unit into `sink`.
+        pub fn drain(
+            &mut self,
+            sink: &mut impl FnMut(Vec<u8>, i64, i64, bool),
+        ) -> RResult<()> {
+            if self.events.is_some() {
+                self.read_events()?;
+                return self.collect(sink);
+            }
+            while unsafe { self.process_output(sink)? } {}
+            Ok(())
+        }
+
+        /// Collects the packets an asynchronous encoder has announced. Calling
+        /// `ProcessOutput` without such an announcement makes some drivers
+        /// (NVENC / AMF / QSV) return `E_UNEXPECTED`, which used to surface as
+        /// "Catastrophic failure" in the log.
+        fn collect(&mut self, sink: &mut impl FnMut(Vec<u8>, i64, i64, bool)) -> RResult<()> {
+            while self.ledger.take_output() {
+                if !unsafe { self.process_output(sink)? } {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        /// Notes every event that has arrived so far. Never waits.
+        fn read_events(&mut self) -> RResult<()> {
+            let Some(events) = &self.events else {
+                return Ok(());
+            };
+            loop {
+                match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(event) => {
+                        let kind = unsafe { event.GetType() }.unwrap_or(0);
+                        self.ledger.record(EncoderEvent::from_media_event(kind));
                     }
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                    Err(e) => return Err(hr(e)),
                 }
             }
         }
@@ -1953,12 +2171,15 @@ float4 PSMain(VSOut i) : SV_Target {
             let mut status = 0u32;
             let mut out = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(None),
+                pSample: ManuallyDrop::new(None),
                 dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
+                pEvents: ManuallyDrop::new(None),
             }];
-
-            match self.transform.ProcessOutput(0, &mut out, &mut status) {
+            let result = self.transform.ProcessOutput(0, &mut out, &mut status);
+            // Both are ours to release, whatever the result.
+            let sample = ManuallyDrop::take(&mut out[0].pSample);
+            drop(ManuallyDrop::take(&mut out[0].pEvents));
+            match result {
                 Ok(()) => {}
                 // Some drivers return `E_UNEXPECTED` instead of
                 // `MF_E_TRANSFORM_NEED_MORE_INPUT` when called without a
@@ -1976,9 +2197,8 @@ float4 PSMain(VSOut i) : SV_Target {
                 Err(e) => return Err(hr(e)),
             }
 
-            let sample = match std::mem::ManuallyDrop::take(&mut out[0].pSample) {
-                Some(s) => s,
-                None => return Ok(false),
+            let Some(sample) = sample else {
+                return Ok(false);
             };
 
             let pts = sample.GetSampleTime().unwrap_or(0);
@@ -1999,50 +2219,6 @@ float4 PSMain(VSOut i) : SV_Target {
 
             sink(payload, pts, dur, keyframe);
             Ok(true)
-        }
-
-        /// Async MFT event pump.
-        ///
-        /// `block` waits for the first event and keeps going until the MFT
-        /// grants an input slot. Without `block` it drains everything already
-        /// queued, counting both input credits and pending outputs.
-        unsafe fn pump_events(&mut self, block: bool) -> RResult<()> {
-            let Some(gen) = self.events.clone() else {
-                self.pending_input = 1;
-                return Ok(());
-            };
-
-            let mut flags = if block {
-                0
-            } else {
-                MF_EVENT_FLAG_NO_WAIT.0
-            };
-            loop {
-                let evt = match gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(flags)) {
-                    Ok(e) => e,
-                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
-                    Err(e) if e.code() == MF_E_MULTIPLE_SUBSCRIBERS => return Ok(()),
-                    Err(e) => return Err(hr(e)),
-                };
-                let kind = evt.GetType().unwrap_or(0);
-                match me_transform_need_input_or(kind) {
-                    EventKind::NeedInput => {
-                        self.pending_input = self.pending_input.saturating_add(1);
-                        if block {
-                            return Ok(());
-                        }
-                    }
-                    EventKind::HaveOutput => {
-                        self.pending_output = self.pending_output.saturating_add(1);
-                    }
-                    EventKind::DrainComplete => return Ok(()),
-                    EventKind::Other => {}
-                }
-
-                // After the first (possibly blocking) event, consume the rest
-                // of the queue without waiting.
-                flags = MF_EVENT_FLAG_NO_WAIT.0;
-            }
         }
 
         unsafe fn renegotiate_output(&mut self) -> RResult<()> {
@@ -2089,25 +2265,6 @@ float4 PSMain(VSOut i) : SV_Target {
         }
     }
 
-    pub(super) enum EventKind {
-        NeedInput,
-        HaveOutput,
-        DrainComplete,
-        Other,
-    }
-
-    fn me_transform_need_input_or(kind: u32) -> EventKind {
-        const NEED_INPUT: u32 = 601; // METransformNeedInput
-        const HAVE_OUTPUT: u32 = 602; // METransformHaveOutput
-        const DRAIN_COMPLETE: u32 = 603; // METransformDrainComplete
-        match kind {
-            NEED_INPUT => EventKind::NeedInput,
-            HAVE_OUTPUT => EventKind::HaveOutput,
-            DRAIN_COMPLETE => EventKind::DrainComplete,
-            _ => EventKind::Other,
-        }
-    }
-
     // ------------------------------------------------------ MF attr helpers
     pub(super) fn set_attr_size(
         t: &IMFMediaType,
@@ -2144,12 +2301,15 @@ float4 PSMain(VSOut i) : SV_Target {
     // ------------------------------------------------------------- muxing
     /// Remuxes ring-buffer packets into a fragmented-friendly MP4 with a
     /// pass-through sink writer (no re-encode, ~1 GB/s effective throughput).
+    ///
+    /// Leaves [`FlushTiming::snapshot`] to the caller.
     pub(super) fn mux(
         path: &Path,
         header: &VideoFormatHeader,
         video: &[EncodedPacket],
         audio: &[EncodedPacket],
-    ) -> RResult<()> {
+    ) -> RResult<FlushTiming> {
+        let write_start = Instant::now();
         unsafe {
             let _session = MfSession::new()?;
             let wide: Vec<u16> = path
@@ -2267,8 +2427,15 @@ float4 PSMain(VSOut i) : SV_Target {
                 }
             }
 
+            let write = elapsed_ms(write_start);
+
+            let finalize_start = Instant::now();
             writer.Finalize().map_err(hr)?;
-            Ok(())
+            Ok(FlushTiming {
+                snapshot: 0.0,
+                write,
+                finalize: elapsed_ms(finalize_start),
+            })
         }
     }
 
@@ -2296,15 +2463,23 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     // -------------------------------------------------------------- misc
-    pub(super) fn rss_bytes() -> u64 {
-        unsafe {
-            let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-            let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, size).is_ok() {
-                pmc.WorkingSetSize as u64
-            } else {
-                0
-            }
+    pub(super) fn process_memory() -> ProcessMemory {
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let read = unsafe {
+            // The size tells Windows that this is the longer version.
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+                size,
+            )
+        };
+        if read.is_err() {
+            return ProcessMemory::default();
+        }
+        ProcessMemory {
+            working_set: counters.WorkingSetSize as u64,
+            private: counters.PrivateUsage as u64,
         }
     }
 
@@ -2329,6 +2504,9 @@ float4 PSMain(VSOut i) : SV_Target {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 
+    /// How often the numbers go to the log, at `debug` level.
+    const SUMMARY_EVERY: Duration = Duration::from_secs(60);
+
     // ------------------------------------------------------- capture loop
     pub(super) fn capture_loop(
         shared: Arc<SharedState>,
@@ -2348,6 +2526,7 @@ float4 PSMain(VSOut i) : SV_Target {
             shared.qpc_freq.load(Ordering::Acquire),
         );
         let mut backoff_ms = 40u64;
+        let mut last_summary = Instant::now();
 
         'outer: while !shared.stop_requested.load(Ordering::Acquire) {
             // ---------------- build (or rebuild) the graphics stack -------
@@ -2406,10 +2585,20 @@ float4 PSMain(VSOut i) : SV_Target {
 
             let mut next_deadline = Instant::now();
             let mut force_key = true;
-            let mut was_gated = false;
-            let mut last_texture: Option<ID3D11Texture2D> = None;
-            let mut fps_window = Instant::now();
-            let mut fps_frames = 0u32;
+            let ring = Arc::clone(&shared.ring);
+            let mut store = |payload: Vec<u8>, pts_hns, duration_hns, keyframe| {
+                ring.lock().push(EncodedPacket {
+                    track: TrackKind::Video,
+                    data: Arc::from(payload.into_boxed_slice()),
+                    pts_hns,
+                    duration_hns,
+                    keyframe,
+                    generation,
+                });
+            };
+
+            // The latest picture is not in the recording yet.
+            let mut unrecorded = false;
 
             // ---------------------------- steady-state capture ------------
             loop {
@@ -2448,10 +2637,32 @@ float4 PSMain(VSOut i) : SV_Target {
                     // We fell badly behind (machine suspended, GPU stalled):
                     // resync rather than trying to catch up frame by frame.
                     next_deadline = Instant::now() + frame_interval;
-                    shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    shared.frames.lock().dropped();
                 }
 
-                let submit_start = Instant::now();
+                shared.frames.lock().tick(Instant::now());
+                if last_summary.elapsed() >= SUMMARY_EVERY {
+                    last_summary = Instant::now();
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "[yascreenclipper] {}, {} MB private",
+                            shared.frame_stats(),
+                            process_memory().private / (1024 * 1024)
+                        );
+                    }
+                }
+
+                if converter.as_ref().is_some_and(|c| !c.can_convert()) {
+                    // The encoder has fallen behind. Windows keeps collecting
+                    // changes until we ask for them, so what is on screen now is
+                    // late, not lost.
+                    shared.frames.lock().dropped();
+                    if let Err(e) = encoder.drain(&mut store) {
+                        log::warn!("[yascreenclipper] encoder drain failed: {e}");
+                    }
+                    continue;
+                }
+
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
 
@@ -2460,33 +2671,21 @@ float4 PSMain(VSOut i) : SV_Target {
                         .AcquireNextFrame(0, &mut frame_info, &mut resource)
                 };
 
-                let mut texture: Option<ID3D11Texture2D> = None;
+                // Only valid until `ReleaseFrame`.
+                let mut surface: Option<ID3D11Texture2D> = None;
                 match acquire {
-                    Ok(()) => {
-                        // `AccumulatedFrames == 0` means nothing was presented
-                        // since the last acquire. The very first frame after
-                        // arming looks like that and carries an empty surface in
-                        // a different format, so it must never reach the
-                        // converter.
-                        if frame_info.AccumulatedFrames == 0 || resource.is_none() {
-                            texture = last_texture.clone();
-                        } else if let Some(res) = resource.as_ref() {
-                            match res.cast::<ID3D11Texture2D>() {
-                                Ok(t) => {
-                                    last_texture = Some(t.clone());
-                                    texture = Some(t);
-                                }
-                                Err(e) => {
-                                    log::warn!("[yascreenclipper] frame cast failed: {e}");
-                                }
-                            }
-                        }
-                    }
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        // Nothing changed on screen. Re-encode the previous
-                        // surface so the timeline stays constant-frame-rate.
-                        texture = last_texture.clone();
-                    }
+                    // `AccumulatedFrames == 0` means nothing was presented since
+                    // the last acquire. The very first frame after arming looks
+                    // like that and carries an empty surface in a different
+                    // format, so it must never reach the converter.
+                    Ok(()) if frame_info.AccumulatedFrames == 0 => {}
+                    Ok(()) => match resource.as_ref().map(|r| r.cast::<ID3D11Texture2D>()) {
+                        Some(Ok(t)) => surface = Some(t),
+                        Some(Err(e)) => log::warn!("[yascreenclipper] frame cast failed: {e}"),
+                        None => {}
+                    },
+                    // Nothing changed on screen.
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
                     Err(e) if is_device_lost(&e) => {
                         log::warn!("[yascreenclipper] device lost during acquire: {e}");
                         let _ = unsafe { gfx.duplication.ReleaseFrame() };
@@ -2503,27 +2702,32 @@ float4 PSMain(VSOut i) : SV_Target {
                     }
                     Err(e) => {
                         log::warn!("[yascreenclipper] acquire error: {e}");
-                        shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                        shared.frames.lock().dropped();
                         let _ = unsafe { gfx.duplication.ReleaseFrame() };
                         continue;
                     }
                 }
 
-                if let Some(tex) = texture.as_ref() {
-                    // Privacy mode: skip the encoder entirely. This only saves
-                    // work; the ring refuses packets on its own while gated,
-                    // including the one that was being encoded when the gate
-                    // closed. When it lifts, the next frame is forced to a key
-                    // frame so the buffer restarts cleanly.
-                    if shared.privacy_gate.load(Ordering::Acquire) {
-                        was_gated = true;
-                    } else {
+                // Privacy mode: skip the encoder entirely. This only saves work;
+                // the ring refuses packets on its own while gated, including the
+                // one that was being encoded when the gate closed. When it lifts,
+                // the next frame is forced to a key frame so the buffer restarts
+                // cleanly, and has to be a new one: the last picture is from
+                // before the pause.
+                if shared.privacy_gate.load(Ordering::Acquire) {
+                    force_key = true;
+                    if let Some(converter) = converter.as_mut() {
+                        converter.forget_latest();
+                    }
+                    shared.frames.lock().paused();
+                } else {
+                    if let Some(surface) = surface.as_ref() {
                         // Build the converter from the surface we actually got,
-                        // and rebuild it (cheaply) if the desktop switches
-                        // format underneath us.
-                        if !converter.as_ref().is_some_and(|c| c.accepts(tex)) {
+                        // and rebuild it (cheaply) if the desktop switches format
+                        // underneath us.
+                        if !converter.as_ref().is_some_and(|c| c.accepts(surface)) {
                             let mut desc = D3D11_TEXTURE2D_DESC::default();
-                            unsafe { tex.GetDesc(&mut desc) };
+                            unsafe { surface.GetDesc(&mut desc) };
                             match ColorConverter::new(
                                 &gfx.device,
                                 &gfx.context,
@@ -2545,10 +2749,11 @@ float4 PSMain(VSOut i) : SV_Target {
                             }
                         }
 
-                        let conv = converter.as_ref().expect("converter built above");
-                        if let Err(e) = conv.convert(tex) {
+                        let convert_start = Instant::now();
+                        let conv = converter.as_mut().expect("converter built above");
+                        if let Err(e) = conv.convert(surface) {
                             log::warn!("[yascreenclipper] color convert failed: {e}");
-                            shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            shared.frames.lock().dropped();
 
                             // Last-resort recovery: the surface changed while we
                             // were converting. Rebuild the whole stack instead of
@@ -2565,44 +2770,42 @@ float4 PSMain(VSOut i) : SV_Target {
                         // stack actually works, so only now is it safe to reset
                         // the rebuild backoff.
                         backoff_ms = 40;
-                        if was_gated {
-                            force_key = true;
-                            was_gated = false;
-                        }
+                        shared.frames.lock().converted(convert_start.elapsed());
+                        unrecorded = true;
+                    }
+
+                    // If nothing changed, this is the same picture as last time,
+                    // so that the timeline stays constant-frame-rate. Before the
+                    // first change there is none.
+                    if let Some(picture) = converter.as_ref().and_then(ColorConverter::latest) {
                         let pts = clock.now_hns();
-                        let submit_ns = submit_start.elapsed().as_nanos() as u64;
                         let encode_start = Instant::now();
-
-                        if let Err(e) = encoder.submit(&conv.nv12, pts, frame_hns, force_key) {
-                            log::warn!("[yascreenclipper] encoder submit failed: {e}");
-                            shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            force_key = false;
+                        let accepted = encoder.submit(
+                            picture,
+                            pts,
+                            frame_hns,
+                            force_key,
+                            frame_interval * 2,
+                            &mut store,
+                        );
+                        match accepted {
+                            Ok(true) => {
+                                force_key = false;
+                                shared
+                                    .frames
+                                    .lock()
+                                    .recorded(encode_start, std::mem::take(&mut unrecorded));
+                            }
+                            Ok(false) => shared.frames.lock().dropped(),
+                            Err(e) => {
+                                log::warn!("[yascreenclipper] encoder submit failed: {e}");
+                                shared.frames.lock().dropped();
+                            }
                         }
-
-                        let ring = Arc::clone(&shared.ring);
-                        let drain = encoder.drain(|payload, pts, dur, key| {
-                            let pkt = EncodedPacket {
-                                track: TrackKind::Video,
-                                data: Arc::from(payload.into_boxed_slice()),
-                                pts_hns: pts,
-                                duration_hns: dur,
-                                keyframe: key,
-                                generation,
-                            };
-                            ring.lock().push(pkt);
-                        });
-
-                        if let Err(e) = drain {
+                        if let Err(e) = encoder.drain(&mut store) {
                             log::warn!("[yascreenclipper] encoder drain failed: {e}");
                         }
-
-                        shared.frames_encoded.fetch_add(1, Ordering::Relaxed);
-                        shared
-                            .encode_ns_total
-                            .fetch_add(encode_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        shared.submit_ns_total.fetch_add(submit_ns, Ordering::Relaxed);
-                        fps_frames += 1;
+                        shared.frames.lock().encoded(encode_start.elapsed());
                     }
                 }
 
@@ -2610,13 +2813,6 @@ float4 PSMain(VSOut i) : SV_Target {
                 // counts the frame and will refuse the next acquire otherwise.
                 unsafe {
                     let _ = gfx.duplication.ReleaseFrame();
-                }
-
-                if fps_window.elapsed() >= Duration::from_millis(500) {
-                    *shared.capture_fps.write() =
-                        fps_frames as f32 / fps_window.elapsed().as_secs_f32();
-                    fps_frames = 0;
-                    fps_window = Instant::now();
                 }
             }
         }
@@ -2644,12 +2840,21 @@ fn mux_packets_to_mp4(
     header: &VideoFormatHeader,
     video: &[EncodedPacket],
     audio: &[EncodedPacket],
-) -> RResult<()> {
+) -> RResult<FlushTiming> {
     win::mux(path, header, video, audio)
 }
 
-pub fn process_rss_bytes() -> u64 {
-    win::rss_bytes()
+/// In bytes, zero if Windows won't say.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessMemory {
+    /// What is in physical memory right now.
+    pub working_set: u64,
+    /// What only this process uses, paged out or not.
+    pub private: u64,
+}
+
+pub fn process_memory() -> ProcessMemory {
+    win::process_memory()
 }
 
 fn set_thread_priority_above_normal() {
@@ -2829,6 +3034,36 @@ mod tests {
         assert_eq!(engine.stats().ring_bytes, 0);
     }
 
+    /// The capture loop overwrites a texture once this count is back to zero.
+    #[test]
+    fn a_sample_counts_as_in_use_until_everyone_has_released_it() {
+        use windows::core::w;
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        if unsafe { LoadLibraryW(w!("mfplat.dll")) }.is_err() {
+            eprintln!("skipped: this Windows has no Media Foundation");
+            return;
+        }
+        let _session = win::MfSession::new().unwrap();
+        let in_use = Arc::new(AtomicU32::new(0));
+        let ours = win::tracked_sample(&in_use).unwrap();
+        let encoders = ours.clone();
+        let repeated = win::tracked_sample(&in_use).unwrap();
+        assert_eq!(in_use.load(Ordering::Acquire), 2);
+
+        drop(ours);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(in_use.load(Ordering::Acquire), 2, "the encoder still holds it");
+
+        drop(encoders);
+        drop(repeated);
+        // Media Foundation may call back from another thread.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while in_use.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "never released");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn a_restart_after_a_disarm_does_not_rearm() {
         let engine = CaptureEngine::new();
@@ -2868,5 +3103,45 @@ mod tests {
         assert!(!join_by(stuck, Some(Instant::now() + Duration::from_millis(30))));
         drop(release);
         assert!(join_by(std::thread::spawn(|| {}), None));
+    }
+
+    #[test]
+    fn only_a_change_to_an_encoder_field_needs_a_restart() {
+        let base = RecorderConfig::default();
+        assert!(!base.needs_restart(&base.clone()));
+
+        let changed = |change: fn(&mut RecorderConfig)| {
+            let mut next = base.clone();
+            change(&mut next);
+            base.needs_restart(&next)
+        };
+
+        let encoder: [fn(&mut RecorderConfig); 11] = [
+            |c| c.target_fps = 120,
+            |c| c.width = 1280,
+            |c| c.height = 720,
+            |c| c.bitrate_kbps = 8_000,
+            |c| c.codec = Codec::Hevc,
+            |c| c.rate_control = RateControl::Vbr,
+            |c| c.gop_seconds = 2,
+            |c| c.quality_level = 90,
+            |c| c.monitor_index = 1,
+            |c| c.capture_system_audio = false,
+            |c| c.capture_microphone = true,
+        ];
+        for (i, change) in encoder.into_iter().enumerate() {
+            assert!(changed(change), "encoder field {i} must restart");
+        }
+
+        let live: [fn(&mut RecorderConfig); 5] = [
+            |c| c.buffer_seconds = 30,
+            |c| c.game_volume = 50,
+            |c| c.mic_volume = 50,
+            |c| c.output_dir = PathBuf::from("elsewhere"),
+            |c| c.output_subfolder = Some("cs2".into()),
+        ];
+        for (i, change) in live.into_iter().enumerate() {
+            assert!(!changed(change), "live field {i} must not restart");
+        }
     }
 }
