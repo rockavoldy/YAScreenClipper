@@ -86,7 +86,7 @@ jobs:
 
           sed -i.bak "1,/^version = /s/^version = \"[^\"]*\"/version = \"$version\"/" Cargo.toml
           rm Cargo.toml.bak
-          cargo update --workspace
+          cargo update --workspace --offline
           git diff -- Cargo.toml Cargo.lock > version.patch
 
           echo "Releasing $version (was $current)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -120,6 +120,13 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          shared-key: debug
+          save-if: false
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -157,11 +164,14 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          shared-key: release
+
       - name: Locate fxc.exe
         uses: ./.github/actions/locate-fxc
-
-      - name: Build release binary
-        run: cargo build --release --locked
 
       - name: Install cargo-packager
         uses: ./.github/actions/cargo-packager
@@ -222,6 +232,12 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          shared-key: release
+
       - name: Build release binary
         run: cargo build --release --locked
 
@@ -257,6 +273,12 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          shared-key: release
 
       - name: Install Linux dependencies
         run: |
@@ -298,22 +320,11 @@ jobs:
         with:
           name: version-bump
 
-      - name: Download Windows artifacts
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: yascreenclipper-${{ needs.prepare.outputs.version }}-windows
-          path: artifacts/
-
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: yascreenclipper-${{ needs.prepare.outputs.version }}-macos
-          path: artifacts/
-
-      - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: yascreenclipper-${{ needs.prepare.outputs.version }}-linux
+          pattern: yascreenclipper-*
+          merge-multiple: true
           path: artifacts/
 
       - name: Commit and tag the version
