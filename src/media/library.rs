@@ -628,7 +628,7 @@ mod imp {
                         if let Some(r) = s.get("r_frame_rate").and_then(|x| x.as_str()) {
                             if let Some((n, d)) = r.split_once('/') {
                                 let n: f32 = n.parse().unwrap_or(0.0);
-                                let d: f32 = d.parse().unwrap_or(1.0).max(1.0);
+                                let d: f32 = d.parse::<f32>().unwrap_or(1.0).max(1.0);
                                 fps = (n / d).round() as u32;
                             }
                         }

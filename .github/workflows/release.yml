@@ -86,7 +86,7 @@ jobs:
 
           sed -i.bak "1,/^version = /s/^version = \"[^\"]*\"/version = \"$version\"/" Cargo.toml
           rm Cargo.toml.bak
-          cargo update --workspace --offline
+          cargo update --workspace
           git diff -- Cargo.toml Cargo.lock > version.patch
 
           echo "Releasing $version (was $current)" | tee -a "$GITHUB_STEP_SUMMARY"

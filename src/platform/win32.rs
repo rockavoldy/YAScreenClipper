@@ -35,13 +35,21 @@ pub fn defer(cx: &App, f: impl FnOnce() + 'static) {
 /// The native handle behind a window. On Windows this is `HWND`, on macOS the
 /// `NSView` pointer backing the `NSWindow`.
 pub fn hwnd(window: &Window) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        #[cfg(windows)]
-        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
-        #[cfg(target_os = "macos")]
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr() as isize),
-        _ => None,
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+            #[cfg(windows)]
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+            #[cfg(target_os = "macos")]
+            RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr() as isize),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = window;
+        None
     }
 }
 
