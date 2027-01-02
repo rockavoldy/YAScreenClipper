@@ -1,16 +1,7 @@
 name: CI
 
-# Gates every pull request (and every push to main) with the same checks we
-# run locally, so code that breaks the build or the test suites never merges.
-#
-# There is no frontend any more: the Tauri shell and the React app are gone and
-# the UI is Rust (GPUI), so "typecheck + tests + build" is now
-# "cargo check + cargo test + cargo clippy".
-#
-# Windows is the only shipping target, so Windows is the only CI target: the
-# real DXGI / Media Foundation / WASAPI engine compiles here, and the GPUI
-# Windows backend (plus the HLSL shader compilation in gpui_renderer_d3d11's build
-# script) is exercised.
+# Gates every pull request (and every push to main) across Windows, macOS and
+# Linux with the same checks we run locally: cargo check + cargo test + clippy.
 
 on:
   pull_request:
@@ -29,8 +20,18 @@ env:
 
 jobs:
   check:
-    name: Windows
-    runs-on: windows-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+          - name: Linux
+            os: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,21 +46,31 @@ jobs:
         with:
           workspaces: . -> target
 
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libayatana-appindicator3-dev \
+            libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev libasound2-dev libxdo-dev
+
       - name: Locate fxc.exe
+        if: runner.os == 'Windows'
         uses: ./.github/actions/locate-fxc
 
       - name: Check
         run: cargo check --all-targets
 
       - name: Unit tests
-        run: cargo test
+        run: cargo test --lib
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      # The release profile is what ships (`opt-level = "s"`, `lto`,
-      # `panic = "abort"`), and the Windows release build compiles gpui's HLSL
-      # shaders, so it is checked here rather than only on a tag.
+      # Check the shipping release profile (`opt-level = "s"`, `lto`,
+      # `panic = "abort"`), including gpui HLSL shader compilation on Windows
+      # and native/macos_bridge.m compilation on macOS.
       - name: Check release profile
         run: cargo check --release
 

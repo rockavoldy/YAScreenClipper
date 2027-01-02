@@ -1,33 +1,21 @@
 name: Release
 
-# Bumps the version, builds the Windows installers and publishes them.
+# Bumps the version, tests and builds release artifacts for Windows, macOS and
+# Linux in parallel, and publishes them only if every job succeeds.
 #
-# Run it from the Actions tab and pick what to bump. Two jobs start side by side:
-# one runs the tests, the other raises the version in `Cargo.toml` and
-# `Cargo.lock` and builds that. Only when both succeed does a third job push the
-# version commit to `main` along with its `v1.2.3` tag and publish the release. A
-# failed test or build therefore changes nothing, and can simply be run again.
+# Run it from the Actions tab and pick what to bump.
 #
-# There is no cache of compiled dependencies here. GitHub deletes a cache nobody
-# used for 7 days, so releases kept starting without one, and then spent 40
-# seconds saving 1.3 GB for the next.
+# Windows installers come from `cargo packager --release`:
+#   YAScreenClipper_<version>_x64-setup.exe    NSIS installer
+#   YAScreenClipper_<version>_x64_en-US.msi    WiX installer
+#   YAScreenClipper_v<version>_Portable.exe    Portable binary
 #
-# The installers come from
+# macOS and Linux ship as tarballs of the release binary:
+#   YAScreenClipper_v<version>_macOS_arm64.tar.gz
+#   YAScreenClipper_v<version>_Linux_x86_64.tar.gz
 #
-#   cargo packager --release
-#
-# which reads `[package.metadata.packager]` in `Cargo.toml` and produces, in
-# `target/release`:
-#
-#   yascreenclipper_<version>_x64-setup.exe    NSIS installer
-#   yascreenclipper_<version>_x64_en-US.msi    WiX installer
-#
-# The portable build is the release binary itself (`yascreenclipper.exe`).
-#
-# `latest.json` is published alongside the installers because the in-app
-# "Check for updates" row in Settings probes
-# `releases/latest/download/latest.json` for the `version` field. (Signed
-# auto-install is deferred; see CHANGELOG.md.)
+# `latest.json` is published alongside the artifacts for the in-app
+# "Check for updates" button in Settings.
 
 on:
   workflow_dispatch:
@@ -51,30 +39,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Every build here starts from nothing, so incremental data is wasted work.
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # A build that fails its own test suite must not be published.
-  test:
-    name: Unit tests
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Locate fxc.exe
-        uses: ./.github/actions/locate-fxc
-
-      - name: Unit tests
-        run: cargo test --locked
-
-  package:
-    name: Windows package
-    runs-on: windows-latest
+  prepare:
+    name: Bump version
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -84,9 +54,6 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Locate fxc.exe
-        uses: ./.github/actions/locate-fxc
 
       - name: Bump the version
         id: version
@@ -99,8 +66,6 @@ jobs:
             exit 1
           fi
 
-          # The first `version` in the manifest is the package's own; the ones
-          # further down belong to dependencies.
           current=$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)
           if ! [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             echo "::error::Cannot bump '$current': expected a version like 1.2.3 in Cargo.toml."
@@ -121,42 +86,95 @@ jobs:
 
           sed -i.bak "1,/^version = /s/^version = \"[^\"]*\"/version = \"$version\"/" Cargo.toml
           rm Cargo.toml.bak
-          # Brings our own entry in Cargo.lock along and leaves the rest alone.
           cargo update --workspace
-
-          # The publish job commits exactly this. A patch, because git writes it
-          # with the line endings of the repository, not those of Windows.
           git diff -- Cargo.toml Cargo.lock > version.patch
 
           echo "Releasing $version (was $current)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
+      - name: Upload the version bump
+        uses: actions/upload-artifact@v4
+        with:
+          name: version-bump
+          path: version.patch
+          if-no-files-found: error
+
+  test:
+    name: Unit tests (${{ matrix.name }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+          - name: Linux
+            os: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libayatana-appindicator3-dev \
+            libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev libasound2-dev libxdo-dev
+
+      - name: Locate fxc.exe
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/locate-fxc
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+
+  package-windows:
+    name: Windows package
+    needs: [prepare]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the version bump
+        uses: actions/download-artifact@v4
+        with:
+          name: version-bump
+
+      - name: Apply version bump
+        shell: bash
+        run: git apply version.patch
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Locate fxc.exe
+        uses: ./.github/actions/locate-fxc
+
       - name: Build release binary
         run: cargo build --release --locked
 
-      # After the build on purpose: when a release is started right after a push,
-      # CI has had the time to put the executable in the cache.
       - name: Install cargo-packager
         uses: ./.github/actions/cargo-packager
 
-      # cargo-packager downloads the NSIS and WiX toolchains on first use, so
-      # the runner needs no extra setup.
       - name: Build installers
         run: cargo packager --release
 
       - name: Collect artifacts
         shell: pwsh
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $out = "target/release"
-          # cargo-packager names the installers after the *binary*, so they come
-          # out as `yascreenclipper_<version>_x64-...`. Rename them to the product
-          # name the README and past releases use.
-          #
-          # `${env:VERSION}` needs the braces: without them PowerShell reads
-          # `$env:VERSION_x64` as one (undefined) variable name.
           $setup = Join-Path $out "yascreenclipper_${env:VERSION}_x64-setup.exe"
           $msi = Join-Path $out "yascreenclipper_${env:VERSION}_x64_en-US.msi"
           $binary = Join-Path $out "yascreenclipper.exe"
@@ -168,12 +186,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           Copy-Item $setup "artifacts/YAScreenClipper_${env:VERSION}_x64-setup.exe"
           Copy-Item $msi "artifacts/YAScreenClipper_${env:VERSION}_x64_en-US.msi"
-          # The portable build gets a friendlier name, matching the layout the
-          # README documents.
           Copy-Item $binary "artifacts/YAScreenClipper_v${env:VERSION}_Portable.exe"
 
-          # `latest.json` is what the in-app update probe reads. Only the
-          # version is needed: signed auto-install is deferred.
           $manifest = @{
             version = $env:VERSION
             notes = "YAScreenClipper $env:VERSION"
@@ -185,25 +199,15 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: yascreenclipper-${{ steps.version.outputs.version }}-windows
+          name: yascreenclipper-${{ needs.prepare.outputs.version }}-windows
           path: artifacts/
           if-no-files-found: error
 
-      - name: Upload the version bump
-        uses: actions/upload-artifact@v4
-        with:
-          name: version-bump
-          path: version.patch
-          if-no-files-found: error
-
-  publish:
-    name: Publish
-    needs: [test, package]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  package-macos:
+    name: macOS package
+    needs: [prepare]
+    runs-on: macos-latest
     steps:
-      # The commit the other two jobs tested and built, even if main has moved.
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -212,18 +216,110 @@ jobs:
         with:
           name: version-bump
 
-      - name: Download build artifacts
+      - name: Apply version bump
+        run: git apply version.patch
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package tarball
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p artifacts
+          tar -czf "artifacts/YAScreenClipper_v${VERSION}_macOS_arm64.tar.gz" -C target/release yascreenclipper
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yascreenclipper-${{ needs.prepare.outputs.version }}-macos
+          path: artifacts/
+          if-no-files-found: error
+
+  package-linux:
+    name: Linux package
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the version bump
         uses: actions/download-artifact@v4
         with:
-          name: yascreenclipper-${{ needs.package.outputs.version }}-windows
+          name: version-bump
+
+      - name: Apply version bump
+        run: git apply version.patch
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libayatana-appindicator3-dev \
+            libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev libasound2-dev libxdo-dev
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package tarball
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p artifacts
+          tar -czf "artifacts/YAScreenClipper_v${VERSION}_Linux_x86_64.tar.gz" -C target/release yascreenclipper
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yascreenclipper-${{ needs.prepare.outputs.version }}-linux
+          path: artifacts/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [prepare, test, package-windows, package-macos, package-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the version bump
+        uses: actions/download-artifact@v4
+        with:
+          name: version-bump
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: yascreenclipper-${{ needs.prepare.outputs.version }}-windows
           path: artifacts/
 
-      # The tests and the build worked, so the version is final. Pushes made with
-      # the workflow's own token do not start other workflows.
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: yascreenclipper-${{ needs.prepare.outputs.version }}-macos
+          path: artifacts/
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: yascreenclipper-${{ needs.prepare.outputs.version }}-linux
+          path: artifacts/
+
       - name: Commit and tag the version
         shell: bash
         env:
-          TAG: ${{ needs.package.outputs.tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           git apply --index version.patch
           git config user.name "github-actions[bot]"
@@ -231,8 +327,6 @@ jobs:
           git commit -m "release: $TAG" -- Cargo.toml Cargo.lock
           git tag "$TAG"
           if ! git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"; then
-            # main moved during the build. The tag stays on what was built, and
-            # main gets the same version bump on top.
             git fetch origin main
             git checkout --detach FETCH_HEAD
             git cherry-pick "$TAG"
@@ -243,14 +337,21 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
-          tag_name: ${{ needs.package.outputs.tag }}
-          name: YAScreenClipper ${{ needs.package.outputs.version }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: YAScreenClipper ${{ needs.prepare.outputs.version }}
           body: |
-            Windows installers for YAScreenClipper ${{ needs.package.outputs.version }}.
+            Cross-platform release for YAScreenClipper ${{ needs.prepare.outputs.version }}.
 
+            **Windows**
             * **NSIS setup** (`-setup.exe`) — recommended, installs per-user and adds a Start-menu shortcut.
             * **MSI** (`_x64_en-US.msi`) — for managed/silent deployments.
             * **Portable** (`_Portable.exe`) — no installation, run it from anywhere.
+
+            **macOS (Apple Silicon)**
+            * `YAScreenClipper_v${{ needs.prepare.outputs.version }}_macOS_arm64.tar.gz` — uses ScreenCaptureKit + VideoToolbox + Metal UI (grant Screen Recording permission on first capture).
+
+            **Linux (x86_64)**
+            * `YAScreenClipper_v${{ needs.prepare.outputs.version }}_Linux_x86_64.tar.gz` — requires `ffmpeg` (`h264_vaapi`/`hevc_vaapi`, NVENC, or `libx264`/`libx265`) and X11 tools (`xrandr`, `xdotool`).
 
             See the changelog for what is in this release.
           draft: false

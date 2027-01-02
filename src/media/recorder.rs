@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
 use super::encoder_events::{EncoderEvent, EventLedger, Next};
 use super::ring::{EncodedPacket, RollingRingBuffer, TrackKind};
 use super::telemetry::{FrameStats, FrameTelemetry};
@@ -58,7 +59,10 @@ pub enum EncoderVendor {
     Nvenc,
     AmdAmf,
     IntelQsv,
+    VideoToolbox,
+    Vaapi,
     MediaFoundationSoftware,
+    FfmpegSoftware,
     Unavailable,
 }
 
@@ -68,19 +72,27 @@ impl EncoderVendor {
             EncoderVendor::Nvenc => "NVIDIA NVENC",
             EncoderVendor::AmdAmf => "AMD AMF (VCE)",
             EncoderVendor::IntelQsv => "Intel Quick Sync",
+            EncoderVendor::VideoToolbox => "Apple VideoToolbox",
+            EncoderVendor::Vaapi => "VA-API (AMD / Intel)",
             EncoderVendor::MediaFoundationSoftware => "Media Foundation (software)",
+            EncoderVendor::FfmpegSoftware => "Software (FFmpeg)",
             EncoderVendor::Unavailable => "Unavailable",
         }
     }
 
-    /// Hardware MFTs get the low-latency + async unlock treatment.
+    /// Hardware encoders get the low-latency + async unlock treatment.
     pub fn is_hardware(self) -> bool {
         matches!(
             self,
-            EncoderVendor::Nvenc | EncoderVendor::AmdAmf | EncoderVendor::IntelQsv
+            EncoderVendor::Nvenc
+                | EncoderVendor::AmdAmf
+                | EncoderVendor::IntelQsv
+                | EncoderVendor::VideoToolbox
+                | EncoderVendor::Vaapi
         )
     }
 
+    #[cfg(windows)]
     fn from_friendly_name(name: &str) -> Self {
         let n = name.to_ascii_lowercase();
         if n.contains("nvidia") || n.contains("nvenc") {
@@ -161,6 +173,7 @@ impl RateControl {
     }
 
     /// `eAVEncCommonRateControlMode_*` from `codecapi.h`.
+    #[cfg(windows)]
     fn codec_mode(self) -> u32 {
         match self {
             RateControl::Cbr => 0,
@@ -392,6 +405,8 @@ struct SharedState {
     ring: Arc<Mutex<RollingRingBuffer>>,
     qpc_origin: AtomicI64,
     qpc_freq: AtomicI64,
+    #[cfg(not(windows))]
+    clock_origin: Mutex<Instant>,
 }
 
 impl SharedState {
@@ -416,19 +431,35 @@ impl SharedState {
                 cfg.bitrate_kbps,
             ))),
             qpc_origin: {
-                let mut now = 0i64;
-                unsafe {
-                    let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut now);
+                #[cfg(windows)]
+                {
+                    let mut now = 0i64;
+                    unsafe {
+                        let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut now);
+                    }
+                    AtomicI64::new(now)
                 }
-                AtomicI64::new(now)
+                #[cfg(not(windows))]
+                {
+                    AtomicI64::new(0)
+                }
             },
             qpc_freq: {
-                let mut freq = 0i64;
-                unsafe {
-                    let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
+                #[cfg(windows)]
+                {
+                    let mut freq = 0i64;
+                    unsafe {
+                        let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
+                    }
+                    AtomicI64::new(if freq == 0 { 10_000_000 } else { freq })
                 }
-                AtomicI64::new(if freq == 0 { 10_000_000 } else { freq })
+                #[cfg(not(windows))]
+                {
+                    AtomicI64::new(HNS_PER_SECOND)
+                }
             },
+            #[cfg(not(windows))]
+            clock_origin: Mutex::new(Instant::now()),
         }
     }
 
@@ -437,21 +468,26 @@ impl SharedState {
     }
 
     /// Re-anchors the engine clock to "now". Called when the engine is armed so
-    /// the audio and video threads share one epoch: the audio thread used to
-    /// inherit the epoch captured when the app process started, which put every
-    /// audio sample minutes into the future relative to the video, broke ring
-    /// pruning (audio was never evicted) and made clips start with silence and
-    /// run past the video.
+    /// audio and video share one epoch.
     fn reanchor_clock(&self) {
-        let mut now = 0i64;
-        let mut freq = 0i64;
-        unsafe {
-            let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut now);
-            let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
+        #[cfg(windows)]
+        {
+            let mut now = 0i64;
+            let mut freq = 0i64;
+            unsafe {
+                let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut now);
+                let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
+            }
+            self.qpc_origin.store(now, Ordering::Release);
+            self.qpc_freq
+                .store(if freq == 0 { 10_000_000 } else { freq }, Ordering::Release);
         }
-        self.qpc_origin.store(now, Ordering::Release);
-        self.qpc_freq
-            .store(if freq == 0 { 10_000_000 } else { freq }, Ordering::Release);
+        #[cfg(not(windows))]
+        {
+            *self.clock_origin.lock() = Instant::now();
+            self.qpc_origin.store(0, Ordering::Release);
+            self.qpc_freq.store(HNS_PER_SECOND, Ordering::Release);
+        }
     }
 
     /// Copies the samples first, so that sorting them never holds up the
@@ -463,11 +499,18 @@ impl SharedState {
 
     /// "Now" on the clock that stamps packets.
     fn now_hns(&self) -> i64 {
-        win::QpcClock::from_shared(
-            self.qpc_origin.load(Ordering::Acquire),
-            self.qpc_freq.load(Ordering::Acquire),
-        )
-        .now_hns()
+        #[cfg(windows)]
+        {
+            win::QpcClock::from_shared(
+                self.qpc_origin.load(Ordering::Acquire),
+                self.qpc_freq.load(Ordering::Acquire),
+            )
+            .now_hns()
+        }
+        #[cfg(not(windows))]
+        {
+            (self.clock_origin.lock().elapsed().as_nanos() / 100) as i64
+        }
     }
 
     fn fail(&self, msg: impl Into<String>) {
@@ -487,6 +530,21 @@ pub fn default_output_dir() -> PathBuf {
     {
         if let Ok(profile) = std::env::var("USERPROFILE") {
             return PathBuf::from(profile).join("Videos").join("YAScreenClipper");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Movies").join("YAScreenClipper");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(videos) = std::env::var_os("XDG_VIDEOS_DIR") {
+            return PathBuf::from(videos).join("YAScreenClipper");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Videos").join("YAScreenClipper");
         }
     }
     std::env::temp_dir().join("YAScreenClipper")
@@ -754,6 +812,8 @@ impl CaptureEngine {
         let shared = Arc::clone(&self.shared);
         let fmt = Arc::clone(&self.video_format);
         let thread_cfg = cfg.clone();
+        let game_gain = Arc::clone(&self.game_gain);
+        let mic_gain = Arc::clone(&self.mic_gain);
         let handle = std::thread::Builder::new()
             .name("yascreenclipper-capture".into())
             .spawn(move || {
@@ -761,7 +821,7 @@ impl CaptureEngine {
                 // must also never starve the game: "above normal" is the sweet
                 // spot measured across NVENC/AMF/QSV on 6-16 core parts.
                 set_thread_priority_above_normal();
-                capture_thread_main(shared, thread_cfg, fmt);
+                capture_thread_main(shared, thread_cfg, fmt, game_gain, mic_gain);
             })
             .map_err(|e| RecorderError::Other(format!("failed to spawn capture thread: {e}")))?;
         *self.worker.lock() = Some(handle);
@@ -941,6 +1001,7 @@ impl Drop for CaptureEngine {
 //                        WINDOWS IMPLEMENTATION
 // ===========================================================================
 
+#[cfg(windows)]
 mod win {
     use super::*;
     use std::mem::ManuallyDrop;
@@ -1396,6 +1457,35 @@ mod win {
                     0,
                     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 );
+                // Disable driver auto-processing and edge enhancement / noise
+                // reduction filters so GPU drivers (especially AMD/Intel) do
+                // not inject artificial sharpening or ringing into the frame.
+                vcontext.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+                let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+                if enumerator.GetVideoProcessorCaps(&mut caps).is_ok() {
+                    if caps.FilterCaps & D3D11_VIDEO_PROCESSOR_FILTER_CAPS_EDGE_ENHANCEMENT.0 as u32
+                        != 0
+                    {
+                        vcontext.VideoProcessorSetStreamFilter(
+                            &processor,
+                            0,
+                            D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
+                            false,
+                            0,
+                        );
+                    }
+                    if caps.FilterCaps & D3D11_VIDEO_PROCESSOR_FILTER_CAPS_NOISE_REDUCTION.0 as u32
+                        != 0
+                    {
+                        vcontext.VideoProcessorSetStreamFilter(
+                            &processor,
+                            0,
+                            D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
+                            false,
+                            0,
+                        );
+                    }
+                }
 
                 // Made here so that a GPU that cannot do it fails right away.
                 let first = Picture::new(device, &vdevice, &enumerator, dst_w, dst_h)?;
@@ -1686,7 +1776,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 let ps = ps.ok_or_else(|| RecorderError::Other("no pixel shader".into()))?;
 
                 let samp_desc = D3D11_SAMPLER_DESC {
-                    Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                     AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
                     AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
                     AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -2823,6 +2913,772 @@ float4 PSMain(VSOut i) : SV_Target {
 
 }
 
+// ===========================================================================
+//                        MACOS IMPLEMENTATION
+// ===========================================================================
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use crate::platform::macos;
+    use std::ffi::{CStr, c_char, c_void};
+
+    struct CallbackCtx {
+        shared: Arc<SharedState>,
+        fmt: Arc<Mutex<Option<VideoFormatHeader>>>,
+        generation: u32,
+        last_error: Mutex<Option<String>>,
+    }
+
+    extern "C" fn on_video(
+        ctx: *mut c_void,
+        data: *const u8,
+        len: usize,
+        pts_hns: i64,
+        dur_hns: i64,
+        keyframe: i32,
+    ) {
+        if ctx.is_null() || data.is_null() || len == 0 {
+            return;
+        }
+        let c = unsafe { &*(ctx as *const CallbackCtx) };
+        if c.shared.privacy_gate.load(Ordering::Acquire) {
+            c.shared.frames.lock().paused();
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        c.shared.ring.lock().push(EncodedPacket {
+            track: TrackKind::Video,
+            data: Arc::from(slice),
+            pts_hns,
+            duration_hns: dur_hns,
+            keyframe: keyframe != 0,
+            generation: c.generation,
+        });
+        let now = Instant::now();
+        let mut frames = c.shared.frames.lock();
+        frames.tick(now);
+        frames.recorded(now, true);
+    }
+
+    extern "C" fn on_audio(
+        ctx: *mut c_void,
+        data: *const u8,
+        len: usize,
+        pts_hns: i64,
+        dur_hns: i64,
+    ) {
+        if ctx.is_null() || data.is_null() || len == 0 {
+            return;
+        }
+        let c = unsafe { &*(ctx as *const CallbackCtx) };
+        if c.shared.privacy_gate.load(Ordering::Acquire) {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        c.shared.ring.lock().push(EncodedPacket {
+            track: TrackKind::Audio,
+            data: Arc::from(slice),
+            pts_hns,
+            duration_hns: dur_hns,
+            keyframe: true,
+            generation: c.generation,
+        });
+    }
+
+    extern "C" fn on_header(
+        ctx: *mut c_void,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        codec: u8,
+        seq_hdr: *const u8,
+        seq_len: usize,
+    ) {
+        if ctx.is_null() {
+            return;
+        }
+        let c = unsafe { &*(ctx as *const CallbackCtx) };
+        let sequence_header = if !seq_hdr.is_null() && seq_len > 0 {
+            unsafe { std::slice::from_raw_parts(seq_hdr, seq_len).to_vec() }
+        } else {
+            Vec::new()
+        };
+        *c.shared.dimensions.write() = (width, height);
+        *c.fmt.lock() = Some(VideoFormatHeader {
+            width,
+            height,
+            fps_num: fps,
+            fps_den: 1,
+            bitrate: bitrate_bps,
+            profile: 0,
+            codec,
+            sequence_header,
+        });
+        c.shared.set_state(EngineState::Buffering);
+    }
+
+    extern "C" fn on_status(ctx: *mut c_void, is_error: i32, msg: *const c_char) {
+        if ctx.is_null() || msg.is_null() {
+            return;
+        }
+        let c = unsafe { &*(ctx as *const CallbackCtx) };
+        let text = unsafe { CStr::from_ptr(msg).to_string_lossy().into_owned() };
+        if is_error != 0 {
+            *c.last_error.lock() = Some(text);
+        } else {
+            log::info!("[yascreenclipper::macos] {text}");
+        }
+    }
+
+    pub(super) fn capture_loop(
+        shared: Arc<SharedState>,
+        cfg: RecorderConfig,
+        fmt: Arc<Mutex<Option<VideoFormatHeader>>>,
+        game_gain: Arc<AtomicU32>,
+        mic_gain: Arc<AtomicU32>,
+    ) {
+        let generation = shared.generation.load(Ordering::Acquire);
+        let ctx = Box::new(CallbackCtx {
+            shared: Arc::clone(&shared),
+            fmt,
+            generation,
+            last_error: Mutex::new(None),
+        });
+        let ctx_ptr = Box::into_raw(ctx);
+
+        let mut adapter_buf = [0 as c_char; 256];
+        let mut encoder_buf = [0 as c_char; 256];
+        let mut is_hw = 0i32;
+        let rc = match cfg.rate_control {
+            RateControl::Cbr => 0u8,
+            RateControl::Vbr => 1u8,
+            RateControl::Quality => 2u8,
+        };
+        let codec = match cfg.codec {
+            Codec::H264 => 0u8,
+            Codec::Hevc => 1u8,
+        };
+
+        let handle = unsafe {
+            macos::ysc_capture_start(
+                cfg.monitor_index,
+                cfg.width,
+                cfg.height,
+                cfg.target_fps,
+                cfg.bitrate_kbps,
+                codec,
+                rc,
+                cfg.gop_seconds,
+                cfg.quality_level,
+                i32::from(cfg.capture_system_audio),
+                i32::from(cfg.capture_microphone),
+                game_gain.as_ptr(),
+                mic_gain.as_ptr(),
+                ctx_ptr as *mut c_void,
+                on_video,
+                on_audio,
+                on_header,
+                on_status,
+                adapter_buf.as_mut_ptr(),
+                adapter_buf.len(),
+                encoder_buf.as_mut_ptr(),
+                encoder_buf.len(),
+                &mut is_hw,
+            )
+        };
+
+        if handle.is_null() {
+            let reason = unsafe { &*ctx_ptr }
+                .last_error
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "failed to start ScreenCaptureKit capture".into());
+            shared.fail(reason);
+            shared.running.store(false, Ordering::Release);
+            unsafe { drop(Box::from_raw(ctx_ptr)) };
+            return;
+        }
+
+        let adapter_name = macos::cstr_buf(&adapter_buf);
+        let friendly_name = macos::cstr_buf(&encoder_buf);
+        *shared.encoder.write() = EncoderInfo {
+            vendor: if is_hw != 0 {
+                EncoderVendor::VideoToolbox
+            } else {
+                EncoderVendor::FfmpegSoftware
+            },
+            friendly_name,
+            codec: cfg.codec.as_str().to_string(),
+            hardware: is_hw != 0,
+            adapter_name,
+            dedicated_vram_mb: 0,
+        };
+        *shared.last_error.write() = None;
+        shared.set_state(EngineState::Buffering);
+
+        let mut was_gated = shared.privacy_gate.load(Ordering::Acquire);
+        while !shared.stop_requested.load(Ordering::Acquire) {
+            let gated = shared.privacy_gate.load(Ordering::Acquire);
+            if was_gated && !gated {
+                unsafe { macos::ysc_capture_force_keyframe(handle) };
+            }
+            was_gated = gated;
+            if let Some(err) = unsafe { &*ctx_ptr }.last_error.lock().take() {
+                shared.fail(err);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        unsafe {
+            macos::ysc_capture_stop(handle);
+            drop(Box::from_raw(ctx_ptr));
+        }
+        if !matches!(*shared.state.read(), EngineState::Error) {
+            shared.set_state(EngineState::Idle);
+        }
+        shared.running.store(false, Ordering::Release);
+    }
+
+    pub(super) fn mux(
+        path: &Path,
+        header: &VideoFormatHeader,
+        video: &[EncodedPacket],
+        audio: &[EncodedPacket],
+    ) -> RResult<FlushTiming> {
+        let write_start = Instant::now();
+        let cpath = macos::path_cstr(path).map_err(RecorderError::Other)?;
+        let vpkts: Vec<macos::YscPacket> = video
+            .iter()
+            .map(|p| macos::YscPacket {
+                data: p.data.as_ptr(),
+                len: p.data.len(),
+                pts_hns: p.pts_hns,
+                dur_hns: p.duration_hns,
+                keyframe: i32::from(p.keyframe),
+            })
+            .collect();
+        let apkts: Vec<macos::YscPacket> = audio
+            .iter()
+            .map(|p| macos::YscPacket {
+                data: p.data.as_ptr(),
+                len: p.data.len(),
+                pts_hns: p.pts_hns,
+                dur_hns: p.duration_hns,
+                keyframe: 1,
+            })
+            .collect();
+        let mut err = [0 as c_char; 256];
+        let rc = unsafe {
+            macos::ysc_mux_mp4(
+                cpath.as_ptr(),
+                header.width,
+                header.height,
+                header.fps_num,
+                header.codec,
+                header.sequence_header.as_ptr(),
+                header.sequence_header.len(),
+                vpkts.as_ptr(),
+                vpkts.len(),
+                if apkts.is_empty() {
+                    std::ptr::null()
+                } else {
+                    apkts.as_ptr()
+                },
+                apkts.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(RecorderError::Other(macos::cstr_buf(&err)));
+        }
+        Ok(FlushTiming {
+            snapshot: 0.0,
+            write: elapsed_ms(write_start),
+            finalize: 0.0,
+        })
+    }
+
+    pub(super) fn process_memory() -> ProcessMemory {
+        let mut rss = 0u64;
+        let mut private = 0u64;
+        unsafe { macos::ysc_process_memory(&mut rss, &mut private) };
+        ProcessMemory {
+            working_set: rss,
+            private,
+        }
+    }
+
+    pub(super) fn enumerate_monitors() -> Vec<MonitorInfo> {
+        let mut raw = [macos::YscMonitorInfo {
+            index: 0,
+            width: 0,
+            height: 0,
+            refresh_hz: 60,
+            primary: 0,
+            name: [0; 128],
+        }; 16];
+        let count = unsafe { macos::ysc_enumerate_monitors(raw.as_mut_ptr(), raw.len()) };
+        raw[..count]
+            .iter()
+            .map(|m| MonitorInfo {
+                index: m.index,
+                name: macos::cstr_buf(&m.name),
+                width: m.width,
+                height: m.height,
+                refresh_hz: m.refresh_hz,
+                primary: m.primary != 0,
+                adapter: "Apple Metal GPU".into(),
+            })
+            .collect()
+    }
+}
+
+// ===========================================================================
+//                        LINUX IMPLEMENTATION (FFmpeg + VA-API / NVENC)
+// ===========================================================================
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod linux {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    #[derive(Clone, Copy)]
+    enum LinuxEncoder {
+        Vaapi,
+        Nvenc,
+        Software,
+    }
+
+    fn detect_encoder(codec: Codec) -> LinuxEncoder {
+        let hw_vaapi = std::path::Path::new("/dev/dri/renderD128").exists();
+        let encoders_out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let (vaapi_name, nvenc_name) = match codec {
+            Codec::H264 => ("h264_vaapi", "h264_nvenc"),
+            Codec::Hevc => ("hevc_vaapi", "hevc_nvenc"),
+        };
+        if hw_vaapi && encoders_out.contains(vaapi_name) {
+            LinuxEncoder::Vaapi
+        } else if std::path::Path::new("/dev/nvidia0").exists()
+            && encoders_out.contains(nvenc_name)
+        {
+            LinuxEncoder::Nvenc
+        } else {
+            LinuxEncoder::Software
+        }
+    }
+
+    fn is_keyframe_nal(nal: &[u8], codec: Codec) -> bool {
+        if nal.is_empty() {
+            return false;
+        }
+        match codec {
+            Codec::H264 => (nal[0] & 0x1F) == 5,
+            Codec::Hevc => {
+                let t = (nal[0] >> 1) & 0x3F;
+                (16..=21).contains(&t)
+            }
+        }
+    }
+
+    pub(super) fn capture_loop(
+        shared: Arc<SharedState>,
+        cfg: RecorderConfig,
+        fmt: Arc<Mutex<Option<VideoFormatHeader>>>,
+        _game_gain: Arc<AtomicU32>,
+        _mic_gain: Arc<AtomicU32>,
+    ) {
+        let enc = detect_encoder(cfg.codec);
+        let monitors = enumerate_monitors();
+        let mon = monitors
+            .get(cfg.monitor_index as usize)
+            .or_else(|| monitors.first());
+        let dst_w = if cfg.width > 0 {
+            cfg.width
+        } else {
+            mon.map_or(1920, |m| m.width)
+        } & !1;
+        let dst_h = if cfg.height > 0 {
+            cfg.height
+        } else {
+            mon.map_or(1080, |m| m.height)
+        } & !1;
+        let fps = cfg.target_fps.max(1);
+        let gop = fps.saturating_mul(cfg.gop_seconds.clamp(1, 10)).max(1);
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "x11grab",
+            "-framerate",
+            &fps.to_string(),
+            "-video_size",
+            &format!("{dst_w}x{dst_h}"),
+            "-i",
+            &display,
+        ]);
+
+        let (vendor, friendly, hardware, format_name) = match (enc, cfg.codec) {
+            (LinuxEncoder::Vaapi, Codec::H264) => {
+                cmd.args([
+                    "-vaapi_device",
+                    "/dev/dri/renderD128",
+                    "-vf",
+                    "format=nv12,hwupload",
+                    "-c:v",
+                    "h264_vaapi",
+                    "-b:v",
+                    &format!("{}k", cfg.bitrate_kbps),
+                    "-g",
+                    &gop.to_string(),
+                    "-bf",
+                    "0",
+                ]);
+                (
+                    EncoderVendor::Vaapi,
+                    "FFmpeg VA-API (H.264)".to_string(),
+                    true,
+                    "h264",
+                )
+            }
+            (LinuxEncoder::Vaapi, Codec::Hevc) => {
+                cmd.args([
+                    "-vaapi_device",
+                    "/dev/dri/renderD128",
+                    "-vf",
+                    "format=nv12,hwupload",
+                    "-c:v",
+                    "hevc_vaapi",
+                    "-b:v",
+                    &format!("{}k", cfg.bitrate_kbps),
+                    "-g",
+                    &gop.to_string(),
+                    "-bf",
+                    "0",
+                ]);
+                (
+                    EncoderVendor::Vaapi,
+                    "FFmpeg VA-API (HEVC)".to_string(),
+                    true,
+                    "hevc",
+                )
+            }
+            (LinuxEncoder::Nvenc, Codec::H264) => {
+                cmd.args([
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p4",
+                    "-tune",
+                    "ull",
+                    "-b:v",
+                    &format!("{}k", cfg.bitrate_kbps),
+                    "-g",
+                    &gop.to_string(),
+                    "-bf",
+                    "0",
+                ]);
+                (
+                    EncoderVendor::Nvenc,
+                    "FFmpeg NVENC (H.264)".to_string(),
+                    true,
+                    "h264",
+                )
+            }
+            (LinuxEncoder::Nvenc, Codec::Hevc) => {
+                cmd.args([
+                    "-c:v",
+                    "hevc_nvenc",
+                    "-preset",
+                    "p4",
+                    "-tune",
+                    "ull",
+                    "-b:v",
+                    &format!("{}k", cfg.bitrate_kbps),
+                    "-g",
+                    &gop.to_string(),
+                    "-bf",
+                    "0",
+                ]);
+                (
+                    EncoderVendor::Nvenc,
+                    "FFmpeg NVENC (HEVC)".to_string(),
+                    true,
+                    "hevc",
+                )
+            }
+            (LinuxEncoder::Software, Codec::H264) => {
+                cmd.args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-b:v",
+                    &format!("{}k", cfg.bitrate_kbps),
+                    "-g",
+                    &gop.to_string(),
+                ]);
+                (
+                    EncoderVendor::FfmpegSoftware,
+                    "FFmpeg libx264 (software)".to_string(),
+                    false,
+                    "h264",
+                )
+            }
+            (LinuxEncoder::Software, Codec::Hevc) => {
+                cmd.args([
+                    "-c:v",
+                    "libx265",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-b:v",
+                    &format!("{}k", cfg.bitrate_kbps),
+                    "-g",
+                    &gop.to_string(),
+                ]);
+                (
+                    EncoderVendor::FfmpegSoftware,
+                    "FFmpeg libx265 (software)".to_string(),
+                    false,
+                    "hevc",
+                )
+            }
+        };
+
+        cmd.args(["-f", format_name, "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                shared.fail(format!(
+                    "could not start ffmpeg (install ffmpeg for Linux capture): {e}"
+                ));
+                shared.running.store(false, Ordering::Release);
+                return;
+            }
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            shared.fail("ffmpeg stdout pipe missing");
+            shared.running.store(false, Ordering::Release);
+            return;
+        };
+
+        *shared.encoder.write() = EncoderInfo {
+            vendor,
+            friendly_name: friendly,
+            codec: cfg.codec.as_str().to_string(),
+            hardware,
+            adapter_name: if hardware { "Linux GPU".into() } else { "CPU".into() },
+            dedicated_vram_mb: 0,
+        };
+        *shared.dimensions.write() = (dst_w, dst_h);
+        *fmt.lock() = Some(VideoFormatHeader {
+            width: dst_w,
+            height: dst_h,
+            fps_num: fps,
+            fps_den: 1,
+            bitrate: cfg.bitrate_kbps * 1000,
+            profile: 0,
+            codec: if cfg.codec == Codec::H264 { 0 } else { 1 },
+            sequence_header: Vec::new(),
+        });
+        shared.set_state(EngineState::Buffering);
+
+        let generation = shared.generation.load(Ordering::Acquire);
+        let frame_hns = HNS_PER_SECOND / fps as i64;
+        let mut frame_idx: i64 = 0;
+        let mut buf = [0u8; 64 * 1024];
+        let mut pending = Vec::<u8>::with_capacity(256 * 1024);
+
+        while !shared.stop_requested.load(Ordering::Acquire) {
+            let n = match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            pending.extend_from_slice(&buf[..n]);
+
+            // Split Annex-B stream on 4-byte start codes into access units.
+            while let Some(pos) = pending[4..]
+                .windows(4)
+                .position(|w| w == [0, 0, 0, 1])
+                .map(|p| p + 4)
+            {
+                let unit: Vec<u8> = pending.drain(..pos).collect();
+                if unit.len() <= 4 {
+                    continue;
+                }
+                if shared.privacy_gate.load(Ordering::Acquire) {
+                    shared.frames.lock().paused();
+                    continue;
+                }
+                let kf = is_keyframe_nal(&unit[4..], cfg.codec);
+                let pts = frame_idx * frame_hns;
+                frame_idx += 1;
+                shared.ring.lock().push(EncodedPacket {
+                    track: TrackKind::Video,
+                    data: Arc::from(unit.into_boxed_slice()),
+                    pts_hns: pts,
+                    duration_hns: frame_hns,
+                    keyframe: kf,
+                    generation,
+                });
+                let now = Instant::now();
+                let mut frames = shared.frames.lock();
+                frames.tick(now);
+                frames.recorded(now, true);
+            }
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        shared.set_state(EngineState::Idle);
+        shared.running.store(false, Ordering::Release);
+    }
+
+    pub(super) fn mux(
+        path: &Path,
+        header: &VideoFormatHeader,
+        video: &[EncodedPacket],
+        _audio: &[EncodedPacket],
+    ) -> RResult<FlushTiming> {
+        let write_start = Instant::now();
+        let fmt_name = if header.codec == 0 { "h264" } else { "hevc" };
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                fmt_name,
+                "-r",
+                &header.fps_num.max(1).to_string(),
+                "-i",
+                "-",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| RecorderError::Other(format!("ffmpeg mux spawn failed: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            for pkt in video {
+                stdin.write_all(&pkt.data)?;
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|e| RecorderError::Other(format!("ffmpeg mux wait failed: {e}")))?;
+        if !status.success() {
+            return Err(RecorderError::Other(format!(
+                "ffmpeg mux exited with {status}"
+            )));
+        }
+        Ok(FlushTiming {
+            snapshot: 0.0,
+            write: elapsed_ms(write_start),
+            finalize: 0.0,
+        })
+    }
+
+    pub(super) fn process_memory() -> ProcessMemory {
+        let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+            return ProcessMemory::default();
+        };
+        let mut parts = statm.split_whitespace();
+        let _size = parts.next();
+        let rss_pages: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let bytes = rss_pages * 4096;
+        ProcessMemory {
+            working_set: bytes,
+            private: bytes,
+        }
+    }
+
+    pub(super) fn enumerate_monitors() -> Vec<MonitorInfo> {
+        let out = Command::new("xrandr").arg("--query").output();
+        let Ok(out) = out else {
+            return vec![MonitorInfo {
+                index: 0,
+                name: "Display 1".into(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                primary: true,
+                adapter: "Linux Display".into(),
+            }];
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut monitors = Vec::new();
+        for line in text.lines() {
+            if !line.contains(" connected") {
+                continue;
+            }
+            let name = line.split_whitespace().next().unwrap_or("Display").to_string();
+            let primary = line.contains(" primary ");
+            let mut w = 1920u32;
+            let mut h = 1080u32;
+            for tok in line.split_whitespace() {
+                if let Some((res, _pos)) = tok.split_once('+') {
+                    if let Some((ws, hs)) = res.split_once('x') {
+                        if let (Ok(pw), Ok(ph)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
+                            w = pw;
+                            h = ph;
+                            break;
+                        }
+                    }
+                }
+            }
+            monitors.push(MonitorInfo {
+                index: monitors.len() as u32,
+                name,
+                width: w,
+                height: h,
+                refresh_hz: 60,
+                primary,
+                adapter: "Linux Display".into(),
+            });
+        }
+        if monitors.is_empty() {
+            monitors.push(MonitorInfo {
+                index: 0,
+                name: "Display 1".into(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                primary: true,
+                adapter: "Linux Display".into(),
+            });
+        }
+        monitors
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Engine entry points
 // ---------------------------------------------------------------------------
@@ -2831,8 +3687,18 @@ fn capture_thread_main(
     shared: Arc<SharedState>,
     cfg: RecorderConfig,
     fmt: Arc<Mutex<Option<VideoFormatHeader>>>,
+    game_gain: Arc<AtomicU32>,
+    mic_gain: Arc<AtomicU32>,
 ) {
-    win::capture_loop(shared, cfg, fmt);
+    #[cfg(windows)]
+    {
+        let _ = (game_gain, mic_gain);
+        win::capture_loop(shared, cfg, fmt);
+    }
+    #[cfg(target_os = "macos")]
+    mac::capture_loop(shared, cfg, fmt, game_gain, mic_gain);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    linux::capture_loop(shared, cfg, fmt, game_gain, mic_gain);
 }
 
 fn mux_packets_to_mp4(
@@ -2841,10 +3707,15 @@ fn mux_packets_to_mp4(
     video: &[EncodedPacket],
     audio: &[EncodedPacket],
 ) -> RResult<FlushTiming> {
-    win::mux(path, header, video, audio)
+    #[cfg(windows)]
+    return win::mux(path, header, video, audio);
+    #[cfg(target_os = "macos")]
+    return mac::mux(path, header, video, audio);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return linux::mux(path, header, video, audio);
 }
 
-/// In bytes, zero if Windows won't say.
+/// In bytes, zero if the OS won't say.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessMemory {
     /// What is in physical memory right now.
@@ -2854,10 +3725,16 @@ pub struct ProcessMemory {
 }
 
 pub fn process_memory() -> ProcessMemory {
-    win::process_memory()
+    #[cfg(windows)]
+    return win::process_memory();
+    #[cfg(target_os = "macos")]
+    return mac::process_memory();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return linux::process_memory();
 }
 
 fn set_thread_priority_above_normal() {
+    #[cfg(windows)]
     win::boost_thread();
 }
 
@@ -2877,53 +3754,60 @@ pub struct MonitorInfo {
 }
 
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
-    use windows::Win32::Graphics::Dxgi::*;
-    let mut out = Vec::new();
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return out;
-        };
-        let mut flat = 0u32;
-        let mut ai = 0u32;
-        while let Ok(adapter) = factory.EnumAdapters1(ai) {
-            let Ok(adesc) = adapter.GetDesc1() else {
-                ai += 1;
-                continue;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dxgi::*;
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return out;
             };
-            let adapter_name = String::from_utf16_lossy(
-                &adesc.Description[..adesc
-                    .Description
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(adesc.Description.len())],
-            );
-            let mut oi = 0u32;
-            while let Ok(output) = adapter.EnumOutputs(oi) {
-                if let Ok(odesc) = output.GetDesc() {
-                    let r = odesc.DesktopCoordinates;
-                    out.push(MonitorInfo {
-                        index: flat,
-                        name: String::from_utf16_lossy(
-                            &odesc.DeviceName[..odesc
-                                .DeviceName
-                                .iter()
-                                .position(|&c| c == 0)
-                                .unwrap_or(odesc.DeviceName.len())],
-                        ),
-                        width: (r.right - r.left) as u32,
-                        height: (r.bottom - r.top) as u32,
-                        refresh_hz: 0,
-                        primary: r.left == 0 && r.top == 0,
-                        adapter: adapter_name.clone(),
-                    });
+            let mut flat = 0u32;
+            let mut ai = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(ai) {
+                let Ok(adesc) = adapter.GetDesc1() else {
+                    ai += 1;
+                    continue;
+                };
+                let adapter_name = String::from_utf16_lossy(
+                    &adesc.Description[..adesc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(adesc.Description.len())],
+                );
+                let mut oi = 0u32;
+                while let Ok(output) = adapter.EnumOutputs(oi) {
+                    if let Ok(odesc) = output.GetDesc() {
+                        let r = odesc.DesktopCoordinates;
+                        out.push(MonitorInfo {
+                            index: flat,
+                            name: String::from_utf16_lossy(
+                                &odesc.DeviceName[..odesc
+                                    .DeviceName
+                                    .iter()
+                                    .position(|&c| c == 0)
+                                    .unwrap_or(odesc.DeviceName.len())],
+                            ),
+                            width: (r.right - r.left) as u32,
+                            height: (r.bottom - r.top) as u32,
+                            refresh_hz: 0,
+                            primary: r.left == 0 && r.top == 0,
+                            adapter: adapter_name.clone(),
+                        });
+                    }
+                    flat += 1;
+                    oi += 1;
                 }
-                flat += 1;
-                oi += 1;
+                ai += 1;
             }
-            ai += 1;
         }
+        out
     }
-    out
+    #[cfg(target_os = "macos")]
+    return mac::enumerate_monitors();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return linux::enumerate_monitors();
 }
 
 #[cfg(test)]
@@ -3035,6 +3919,7 @@ mod tests {
     }
 
     /// The capture loop overwrites a texture once this count is back to zero.
+    #[cfg(windows)]
     #[test]
     fn a_sample_counts_as_in_use_until_everyone_has_released_it() {
         use windows::core::w;

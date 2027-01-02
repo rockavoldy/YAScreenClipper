@@ -274,6 +274,28 @@ impl Settings {
                 return PathBuf::from(appdata).join("YAScreenClipper").join("settings.json");
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("YAScreenClipper")
+                    .join("settings.json");
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+                return PathBuf::from(xdg).join("yascreenclipper").join("settings.json");
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join("yascreenclipper")
+                    .join("settings.json");
+            }
+        }
         std::env::temp_dir().join("YAScreenClipper").join("settings.json")
     }
 }

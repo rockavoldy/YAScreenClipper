@@ -77,9 +77,8 @@ pub fn open_releases_page() -> Result<(), String> {
     crate::platform::win32::shell_open(std::path::Path::new(RELEASES_PAGE), false)
 }
 
-/// Minimal HTTPS GET via WinHTTP. Follows redirects (GitHub's download URL
-/// redirects to a CDN), caps the body at 64 KiB — the manifest is a few hundred
-/// bytes and anything larger is not the manifest.
+/// Minimal HTTPS GET. Uses WinHTTP on Windows and `curl` on macOS/Linux.
+#[cfg(windows)]
 fn http_get(url: &str) -> Result<String, String> {
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_STATUS_CODE,
@@ -91,7 +90,6 @@ fn http_get(url: &str) -> Result<String, String> {
     const MAX_BODY: usize = 64 * 1024;
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
 
-    // Split "https://host/path" into the pieces WinHTTP wants.
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "only https is supported".to_string())?;
@@ -145,8 +143,6 @@ fn http_get(url: &str) -> Result<String, String> {
             );
             let mut out = Err("WinHttpSendRequest failed".to_string());
             if send != 0 && WinHttpReceiveResponse(request, std::ptr::null_mut()) != 0 {
-                // Only a 200 is the manifest; a 302 to the login page or a 404
-                // must not be parsed as JSON.
                 let mut status: u32 = 0;
                 let mut len = std::mem::size_of::<u32>() as u32;
                 let ok_status = WinHttpQueryHeaders(
@@ -191,6 +187,21 @@ fn http_get(url: &str) -> Result<String, String> {
         WinHttpCloseHandle(session);
         result
     }
+}
+
+#[cfg(not(windows))]
+fn http_get(url: &str) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err("only https is supported".into());
+    }
+    let output = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "10", "--max-filesize", "65536", url])
+        .output()
+        .map_err(|e| format!("curl failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("release feed fetch failed ({})", output.status));
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("release manifest is not UTF-8: {e}"))
 }
 
 #[cfg(test)]

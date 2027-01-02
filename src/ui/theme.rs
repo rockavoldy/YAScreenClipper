@@ -29,8 +29,18 @@ pub const OK: u32 = 0x107c10;
 pub const WARN: u32 = 0x8a5a00;
 pub const DANGER: u32 = 0xc42b1c;
 
+#[cfg(windows)]
 pub const SANS: &str = "Segoe UI";
+#[cfg(windows)]
 pub const MONO: &str = "Consolas";
+#[cfg(target_os = "macos")]
+pub const SANS: &str = ".SystemUIFont";
+#[cfg(target_os = "macos")]
+pub const MONO: &str = "Menlo";
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const SANS: &str = "sans-serif";
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const MONO: &str = "monospace";
 
 /// Semantic colors resolved once per frame so the render path does no hex math.
 #[derive(Debug, Clone, Copy)]
@@ -274,6 +284,7 @@ mod tests {
         assert_eq!(p.tone(Tone::Info), p.text);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_theme_uses_standard_windows_fonts() {
         assert_eq!(SANS, "Segoe UI");

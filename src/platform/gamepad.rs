@@ -16,8 +16,11 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+#[cfg(windows)]
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
+#[cfg(windows)]
 use std::time::Duration;
 
 /// A numbered controller button. The numbering is fixed by [`from_gilrs`] so a
@@ -100,6 +103,7 @@ impl GamepadButton {
     }
 
     /// Maps gilrs' semantic layout onto our stable numbering.
+    #[cfg(windows)]
     pub fn from_gilrs(button: gilrs::Button) -> Option<Self> {
         use gilrs::Button as G;
         let index = match button {
@@ -146,13 +150,18 @@ impl Listener {
     pub fn start() -> Self {
         let (tx, presses) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        let spawned = std::thread::Builder::new()
-            .name("yascreenclipper-gamepad".to_string())
-            .spawn(move || listen(tx, &stopped));
-        if let Err(e) = spawned {
-            log::warn!("[yascreenclipper] could not start the gamepad listener: {e}");
+        #[cfg(windows)]
+        {
+            let stopped = Arc::clone(&stop);
+            let spawned = std::thread::Builder::new()
+                .name("yascreenclipper-gamepad".to_string())
+                .spawn(move || listen(tx, &stopped));
+            if let Err(e) = spawned {
+                log::warn!("[yascreenclipper] could not start the gamepad listener: {e}");
+            }
         }
+        #[cfg(not(windows))]
+        let _ = tx;
         Self { presses, stop }
     }
 
@@ -169,6 +178,7 @@ impl Drop for Listener {
     }
 }
 
+#[cfg(windows)]
 fn listen(presses: Sender<GamepadButton>, stop: &AtomicBool) {
     let mut gilrs = match gilrs::Gilrs::new() {
         Ok(gilrs) => gilrs,
@@ -252,6 +262,7 @@ mod tests {
         assert_eq!(GamepadButton(9).to_string(), "Button 9");
     }
 
+    #[cfg(windows)]
     #[test]
     fn gilrs_layout_maps_to_the_stable_numbers() {
         use gilrs::Button as G;

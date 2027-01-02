@@ -17,8 +17,8 @@ pub struct ForegroundApp {
 }
 
 /// Best-effort. Returns `None` only when nothing can be focused (lock screen,
-/// UAC secure desktop) or the query genuinely fails — never as the normal
-/// answer for a running game, see [`exe_name_for_pid`].
+/// UAC secure desktop) or the query genuinely fails.
+#[cfg(windows)]
 pub fn foreground_app() -> Option<ForegroundApp> {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let hwnd = unsafe { GetForegroundWindow() };
@@ -28,12 +28,67 @@ pub fn foreground_app() -> Option<ForegroundApp> {
     })
 }
 
-/// Lowercase exe name of the foreground process, if any.
-pub fn foreground_exe() -> Option<String> {
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    exe_name_for_window(unsafe { GetForegroundWindow() })
+#[cfg(target_os = "macos")]
+pub fn foreground_app() -> Option<ForegroundApp> {
+    let mut exe_buf = [0 as std::ffi::c_char; 256];
+    let mut fills: i32 = -1;
+    let ok = unsafe {
+        crate::platform::macos::ysc_foreground_app(
+            exe_buf.as_mut_ptr(),
+            exe_buf.len(),
+            &mut fills,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let exe = crate::platform::macos::cstr_buf(&exe_buf);
+    if exe.is_empty() {
+        return None;
+    }
+    let fills_monitor = match fills {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    };
+    Some(ForegroundApp { exe, fills_monitor })
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn foreground_app() -> Option<ForegroundApp> {
+    let out = std::process::Command::new("xdotool")
+        .args(["getwindowfocus", "getwindowpid"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pid_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let comm = std::fs::read_to_string(format!("/proc/{pid_str}/comm")).ok()?;
+    let exe = comm.trim().to_ascii_lowercase();
+    if exe.is_empty() {
+        return None;
+    }
+    Some(ForegroundApp {
+        exe,
+        fills_monitor: None,
+    })
+}
+
+/// Lowercase exe name of the foreground process, if any.
+pub fn foreground_exe() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        exe_name_for_window(unsafe { GetForegroundWindow() })
+    }
+    #[cfg(not(windows))]
+    {
+        foreground_app().map(|a| a.exe)
+    }
+}
+
+#[cfg(windows)]
 fn exe_name_for_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     if hwnd.is_invalid() {
@@ -47,6 +102,7 @@ fn exe_name_for_window(hwnd: windows::Win32::Foundation::HWND) -> Option<String>
     exe_name_for_pid(pid)
 }
 
+#[cfg(windows)]
 fn window_fills_monitor(hwnd: windows::Win32::Foundation::HWND) -> Option<bool> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
@@ -75,6 +131,7 @@ fn window_fills_monitor(hwnd: windows::Win32::Foundation::HWND) -> Option<bool> 
     }
 }
 
+#[cfg(windows)]
 fn covers(
     window: &windows::Win32::Foundation::RECT,
     monitor: &windows::Win32::Foundation::RECT,
@@ -85,14 +142,7 @@ fn covers(
         && window.bottom >= monitor.bottom
 }
 
-/// Resolves the (lowercase) executable name for a PID.
-///
-/// Primary path: a `CreateToolhelp32Snapshot` process list. Snapshotting does
-/// **not** open the target process, so it works for elevated games and
-/// anti-cheat-protected processes that deny `OpenProcess` from a non-elevated
-/// YAScreenClipper — the classic reason a game was never detected (and, before the
-/// privacy-mode fix, why the deck showed "no game focused" mid-match). Falls
-/// back to `OpenProcess` + `QueryFullProcessImageNameW` if the snapshot fails.
+#[cfg(windows)]
 fn exe_name_for_pid(pid: u32) -> Option<String> {
     unsafe {
         use windows::Win32::Foundation::CloseHandle;
@@ -160,7 +210,7 @@ fn exe_name_for_pid(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::covers;
     use windows::Win32::Foundation::RECT;

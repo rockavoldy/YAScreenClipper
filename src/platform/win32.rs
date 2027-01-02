@@ -32,167 +32,201 @@ pub fn defer(cx: &App, f: impl FnOnce() + 'static) {
     cx.spawn(async move |_cx| f()).detach();
 }
 
-/// The native handle behind a window. It exists as soon as the window does.
+/// The native handle behind a window. On Windows this is `HWND`, on macOS the
+/// `NSView` pointer backing the `NSWindow`.
 pub fn hwnd(window: &Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        #[cfg(windows)]
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr() as isize),
         _ => None,
     }
 }
 
-/// Applies (or clears) `HWND_TOPMOST`. `SetWindowPos` is used instead of
-/// `SetWindowLong` so the change also restacks the window immediately.
+/// Applies (or clears) always-on-top.
 pub fn set_topmost(hwnd: isize, topmost: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-    };
     if hwnd == 0 {
         return;
     }
-    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-    unsafe {
-        SetWindowPos(
-            hwnd as _,
-            insert_after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe {
+            SetWindowPos(
+                hwnd as _,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        crate::platform::macos::ysc_window_set_topmost(hwnd as _, i32::from(topmost));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = topmost;
 }
 
-/// Hides the deck. Hiding rather than destroying is what keeps the capture
-/// engine and the tray icon alive when the user "closes" it with
-/// `minimize_to_tray` on.
+/// Hides the deck without destroying it.
 pub fn hide(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
     if hwnd == 0 {
         return;
     }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        unsafe {
+            ShowWindow(hwnd as _, SW_HIDE);
+        }
+    }
+    #[cfg(target_os = "macos")]
     unsafe {
-        ShowWindow(hwnd as _, SW_HIDE);
+        crate::platform::macos::ysc_window_hide(hwnd as _);
     }
 }
 
 /// Shows the deck, if it was hidden or minimised, and brings it to the front.
-/// Unless the user asked for it, callers must gate this on
-/// [`crate::state::safe_to_raise`]: activating the window while an
-/// exclusive-fullscreen game has focus minimises the game.
 pub fn show(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    };
     if hwnd == 0 {
         return;
     }
-    unsafe {
-        // A minimised window cannot be focused. Restoring any other one would
-        // undo a maximised window.
-        let command = if IsIconic(hwnd as _) != 0 { SW_RESTORE } else { SW_SHOW };
-        ShowWindow(hwnd as _, command);
-        SetForegroundWindow(hwnd as _);
-    }
-}
-
-/// Marks a window as excluded from *every* capture path: DXGI Desktop
-/// Duplication (what the engine records with), Windows Graphics Capture,
-/// `PrintWindow`, `BitBlt`. Phase 1 has no HUD, so nothing calls this yet — it
-/// stays because the deferred HUD is its only caller and the engine would
-/// otherwise record its own overlay.
-pub fn set_capture_excluded(hwnd: isize, excluded: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    };
-    if hwnd == 0 {
-        return;
-    }
-    unsafe {
-        SetWindowDisplayAffinity(
-            hwnd as _,
-            if excluded {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                WDA_NONE
-            },
-        );
-    }
-}
-
-/// Opens a path in its default application, or reveals it in Explorer when
-/// `reveal` is set. Shelling out through `ShellExecuteW` keeps this
-/// dependency-free; `rfd`/`opener` would add a whole tree for one verb.
-pub fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    // `explorer /select,"path"` is the documented way to reveal a file; there
-    // is no ShellExecute verb that does it.
-    let mut file: Vec<u16>;
-    let params: Vec<u16>;
-    let verb = wide("open");
-
-    if reveal {
-        let target = if path.is_dir() {
-            path.parent().unwrap_or(path).to_path_buf()
-        } else {
-            path.to_path_buf()
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
         };
-        file = "explorer.exe".encode_utf16().chain(std::iter::once(0)).collect();
-        params = format!("/select,\"{}\"", target.display())
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-    } else {
-        file = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        params = Vec::new();
+        unsafe {
+            let command = if IsIconic(hwnd as _) != 0 { SW_RESTORE } else { SW_SHOW };
+            ShowWindow(hwnd as _, command);
+            SetForegroundWindow(hwnd as _);
+        }
     }
-
-    let params_ptr = if params.is_empty() {
-        std::ptr::null()
-    } else {
-        params.as_ptr()
-    };
-
-    let code = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_mut_ptr(),
-            params_ptr,
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    // ShellExecuteW returns a value > 32 on success.
-    if code as isize > 32 {
-        Ok(())
-    } else {
-        Err(format!("ShellExecuteW failed (code {})", code as isize))
+    #[cfg(target_os = "macos")]
+    unsafe {
+        crate::platform::macos::ysc_window_show(hwnd as _);
     }
 }
 
-/// Puts one or more files on the clipboard as a `CF_HDROP` file drop — the
-/// shape Discord / Explorer / Slack / Teams paste handlers expect for a video.
-/// Multi-file is the same payload with more NUL-terminated entries and one
-/// extra NUL at the end.
-pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-    use windows_sys::Win32::System::Ole::CF_HDROP;
-    use windows_sys::Win32::UI::Shell::DROPFILES;
+/// Marks a window as excluded from screen capture where supported by the OS.
+pub fn set_capture_excluded(hwnd: isize, excluded: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        };
+        unsafe {
+            SetWindowDisplayAffinity(
+                hwnd as _,
+                if excluded {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                },
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        crate::platform::macos::ysc_window_set_capture_excluded(hwnd as _, i32::from(excluded));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = excluded;
+}
 
+/// Opens a path or URL in its default application, or reveals it in the file manager.
+pub fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        let mut file: Vec<u16>;
+        let params: Vec<u16>;
+        let verb = wide("open");
+
+        if reveal {
+            let target = if path.is_dir() {
+                path.parent().unwrap_or(path).to_path_buf()
+            } else {
+                path.to_path_buf()
+            };
+            file = "explorer.exe".encode_utf16().chain(std::iter::once(0)).collect();
+            params = format!("/select,\"{}\"", target.display())
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+        } else {
+            file = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            params = Vec::new();
+        }
+
+        let params_ptr = if params.is_empty() {
+            std::ptr::null()
+        } else {
+            params.as_ptr()
+        };
+
+        let code = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_mut_ptr(),
+                params_ptr,
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if code as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW failed (code {})", code as isize))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if reveal {
+            cmd.arg("-R");
+        }
+        cmd.arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("open failed: {e}"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let target = if reveal && !path.is_dir() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("xdg-open failed: {e}"))
+    }
+}
+
+/// Puts one or more files on the clipboard as file references.
+pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("nothing to copy".into());
     }
@@ -202,50 +236,112 @@ pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> Result<(), Strin
         }
     }
 
-    let mut wide: Vec<u16> = Vec::new();
-    for p in paths {
-        wide.extend(p.as_os_str().encode_wide());
-        wide.push(0);
-    }
-    wide.push(0); // second NUL terminates the whole list
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+        use windows_sys::Win32::System::Ole::CF_HDROP;
+        use windows_sys::Win32::UI::Shell::DROPFILES;
 
-    let header = std::mem::size_of::<DROPFILES>();
-    let total = header + wide.len() * 2;
-
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("OpenClipboard failed (another app is holding it)".into());
+        let mut wide: Vec<u16> = Vec::new();
+        for p in paths {
+            wide.extend(p.as_os_str().encode_wide());
+            wide.push(0);
         }
-        let result = (|| -> Result<(), String> {
-            if EmptyClipboard() == 0 {
-                return Err("EmptyClipboard failed".into());
+        wide.push(0);
+
+        let header = std::mem::size_of::<DROPFILES>();
+        let total = header + wide.len() * 2;
+
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed (another app is holding it)".into());
             }
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
-            if hmem.is_null() {
-                return Err("GlobalAlloc failed".into());
-            }
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                return Err("GlobalLock returned null".into());
-            }
-            std::ptr::write_bytes(ptr as *mut u8, 0, total);
-            let df = ptr as *mut DROPFILES;
-            (*df).pFiles = header as u32;
-            (*df).fWide = 1;
-            std::ptr::copy_nonoverlapping(
-                wide.as_ptr(),
-                (ptr as *mut u8).add(header) as *mut u16,
-                wide.len(),
-            );
-            GlobalUnlock(hmem);
-            // On success the clipboard owns the HGLOBAL - do not free it.
-            if SetClipboardData(CF_HDROP as u32, hmem as HANDLE).is_null() {
-                return Err("SetClipboardData failed".into());
-            }
+            let result = (|| -> Result<(), String> {
+                if EmptyClipboard() == 0 {
+                    return Err("EmptyClipboard failed".into());
+                }
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
+                if hmem.is_null() {
+                    return Err("GlobalAlloc failed".into());
+                }
+                let ptr = GlobalLock(hmem);
+                if ptr.is_null() {
+                    return Err("GlobalLock returned null".into());
+                }
+                std::ptr::write_bytes(ptr as *mut u8, 0, total);
+                let df = ptr as *mut DROPFILES;
+                (*df).pFiles = header as u32;
+                (*df).fWide = 1;
+                std::ptr::copy_nonoverlapping(
+                    wide.as_ptr(),
+                    (ptr as *mut u8).add(header) as *mut u16,
+                    wide.len(),
+                );
+                GlobalUnlock(hmem);
+                if SetClipboardData(CF_HDROP as u32, hmem as HANDLE).is_null() {
+                    return Err("SetClipboardData failed".into());
+                }
+                Ok(())
+            })();
+            CloseClipboard();
+            result
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cstrings: Vec<std::ffi::CString> = paths
+            .iter()
+            .map(|p| crate::platform::macos::path_cstr(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ptrs: Vec<*const std::ffi::c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+        let mut err = [0 as std::ffi::c_char; 256];
+        let rc = unsafe {
+            crate::platform::macos::ysc_copy_files_to_clipboard(
+                ptrs.as_ptr(),
+                ptrs.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc == 0 {
             Ok(())
-        })();
-        CloseClipboard();
-        result
+        } else {
+            Err(crate::platform::macos::cstr_buf(&err))
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        use std::io::Write;
+        let payload = paths
+            .iter()
+            .map(|p| format!("file://{}\n", p.display()))
+            .collect::<String>();
+        let (prog, args): (&str, &[&str]) = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            ("wl-copy", &["--type", "text/uri-list"])
+        } else {
+            ("xclip", &["-selection", "clipboard", "-t", "text/uri-list"])
+        };
+        let mut child = std::process::Command::new(prog)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{prog} failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(payload.as_bytes())
+                .map_err(|e| format!("{prog} write failed: {e}"))?;
+        }
+        let status = child.wait().map_err(|e| format!("{prog} wait failed: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{prog} exited with {status}"))
+        }
     }
 }
 

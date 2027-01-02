@@ -190,7 +190,10 @@ pub fn vendor_label(stats: &EngineStats) -> &'static str {
         Nvenc => "NVENC",
         AmdAmf => "AMF",
         IntelQsv => "QSV",
+        VideoToolbox => "VT",
+        Vaapi => "VAAPI",
         MediaFoundationSoftware => "MF",
+        FfmpegSoftware => "SW",
         Unavailable => "—",
     }
 }

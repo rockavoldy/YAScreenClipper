@@ -19,8 +19,12 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::recorder::{RecorderError, HNS_PER_SECOND};
-use super::ring::{EncodedPacket, RollingRingBuffer, TrackKind};
+#[cfg(windows)]
+use super::recorder::HNS_PER_SECOND;
+use super::recorder::RecorderError;
+use super::ring::RollingRingBuffer;
+#[cfg(windows)]
+use super::ring::{EncodedPacket, TrackKind};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
@@ -48,6 +52,7 @@ pub fn aac_decoder_config() -> Vec<u8> {
 /// back to the mix format (44.1 kHz USB gear, loopback on strict drivers).
 /// The preferred path is still engine-side conversion; this keeps clips
 /// correct everywhere else. Input and output are both interleaved stereo.
+#[cfg(any(windows, test))]
 struct LinearResampler {
     /// Input frames per output frame.
     step: f64,
@@ -57,6 +62,7 @@ struct LinearResampler {
     have_prev: bool,
 }
 
+#[cfg(any(windows, test))]
 impl LinearResampler {
     fn new(input_rate: u32) -> Self {
         Self {
@@ -105,19 +111,23 @@ impl LinearResampler {
 
 /// The fixed −3 dB pad applied per source when loopback and microphone are
 /// mixed together, so their sum cannot clip.
+#[cfg(any(windows, test))]
 const MIX_PAD: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// Largest mic backlog kept, in interleaved samples (200 ms). The render and
 /// microphone endpoints have independent clocks; if the mic runs slightly fast
 /// its queue must be trimmed somewhere instead of growing for the session.
+#[cfg(any(windows, test))]
 const MAX_MIC_BACKLOG: usize = SAMPLE_RATE as usize * CHANNELS as usize / 5;
 
 /// How many consecutive 8 ms polls may have no loopback packet before the
 /// microphone is allowed to drive the timeline on its own (~256 ms).
+#[cfg(windows)]
 const MAX_IDLE_LOOPBACK_POLLS: u32 = 32;
 
 /// Appends one poll's captured samples to a per-source queue, applying the live
 /// gain and the fixed mix pad exactly once.
+#[cfg(any(windows, test))]
 fn push_source(queue: &mut Vec<f32>, batch: &[f32], gain: f32, pad: f32) {
     let scale = gain * pad;
     queue.extend(batch.iter().map(|s| (*s * scale).clamp(-1.0, 1.0)));
@@ -131,6 +141,7 @@ fn push_source(queue: &mut Vec<f32>, batch: &[f32], gain: f32, pad: f32) {
 /// in that case inserted ~180 samples of digital silence into the game audio
 /// several times a second — heard as continuous crackle whenever the
 /// microphone was enabled.
+#[cfg(any(windows, test))]
 fn mix_into_loopback(pending: &mut Vec<f32>, loopback: &mut Vec<f32>, mic: &mut Vec<f32>) {
     let take = loopback.len();
     if take == 0 {
@@ -151,6 +162,7 @@ fn mix_into_loopback(pending: &mut Vec<f32>, loopback: &mut Vec<f32>, mic: &mut 
 
 /// Drops the oldest mic samples when its clock outruns the loopback clock, so
 /// a long session cannot accumulate an ever-growing mic delay.
+#[cfg(any(windows, test))]
 fn bound_mic_backlog(mic: &mut Vec<f32>) {
     if mic.len() <= MAX_MIC_BACKLOG {
         return;
@@ -166,6 +178,7 @@ fn bound_mic_backlog(mic: &mut Vec<f32>) {
 /// Decodes packed little-endian 24-bit PCM to floats. Reaches the `else`
 /// branch of the WASAPI decoder on 24-bit mix formats (common on USB DACs,
 /// AVRs and TVs); before this the encoder received digital silence.
+#[cfg(any(windows, test))]
 fn pcm24_to_f32(bytes: &[u8], out: &mut Vec<f32>) {
     out.reserve(bytes.len() / 3);
     for s in bytes.as_chunks::<3>().0 {
@@ -232,6 +245,7 @@ impl AudioCapture {
 // Windows implementation
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 mod imp {
     use super::*;
     use windows::Win32::Media::Audio::*;
@@ -937,6 +951,38 @@ mod imp {
             }
             let _ = MFShutdown();
             CoUninitialize();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run(
+        _system: bool,
+        mic: bool,
+        _game_gain: Arc<AtomicU32>,
+        _mic_gain: Arc<AtomicU32>,
+        _stop: Arc<AtomicBool>,
+        _ring: Arc<Mutex<RollingRingBuffer>>,
+        _generation: Arc<AtomicU32>,
+        status: Arc<Mutex<Option<String>>>,
+        _qpc_origin: i64,
+        _qpc_freq: i64,
+    ) {
+        #[cfg(target_os = "macos")]
+        if mic {
+            *status.lock() =
+                Some("Microphone capture is not yet wired on macOS (system audio is active)".into());
+        } else {
+            *status.lock() = None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = mic;
+            *status.lock() = None;
         }
     }
 }

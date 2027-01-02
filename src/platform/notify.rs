@@ -57,6 +57,7 @@ pub fn show(tag: &str, title: &str, body: &str) {
 
 /// The toast body shared by every caller. Kept separate so the XML can be
 /// exercised without raising a toast.
+#[cfg(any(windows, test))]
 fn toast_xml(title: &str, body: &str) -> String {
     // The text is user/OS-derived (clip file names, error strings), so escape
     // anything that would break the XML document.
@@ -76,76 +77,103 @@ fn toast_xml(title: &str, body: &str) -> String {
     )
 }
 
-fn show_blocking(tag: &str, title: &str, body: &str) -> windows::core::Result<()> {
-    use windows::Data::Xml::Dom::XmlDocument;
-    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+fn show_blocking(tag: &str, title: &str, body: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Data::Xml::Dom::XmlDocument;
+        use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    unsafe {
-        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let result = (|| {
-            let document = XmlDocument::new()?;
-            document.LoadXml(&toast_xml(title, body).into())?;
+        unsafe {
+            let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let result = (|| -> windows::core::Result<()> {
+                let document = XmlDocument::new()?;
+                document.LoadXml(&toast_xml(title, body).into())?;
 
-            let toast = ToastNotification::CreateToastNotification(&document)?;
-            toast.SetTag(&tag.into())?;
+                let toast = ToastNotification::CreateToastNotification(&document)?;
+                toast.SetTag(&tag.into())?;
 
-            let notifier = ToastNotificationManager::CreateToastNotifierWithId(&APP_ID.into())?;
-            notifier.Show(&toast)?;
-            Ok(())
-        })();
-        if initialized {
-            CoUninitialize();
+                let notifier = ToastNotificationManager::CreateToastNotifierWithId(&APP_ID.into())?;
+                notifier.Show(&toast)?;
+                Ok(())
+            })();
+            if initialized {
+                CoUninitialize();
+            }
+            result.map_err(|e| e.to_string())
         }
-        result
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tag;
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        );
+        std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = tag;
+        std::process::Command::new("notify-send")
+            .args(["--app-name=YAScreenClipper", title, body])
+            .status()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
-/// Registers `HKCU\Software\Classes\AppUserModelId\<APP_ID>` so an unpackaged
-/// `yascreenclipper.exe` can raise toasts. gpui used to do this lazily on its first
-/// toast; since this module owns the notification path now, it owns the
-/// registration too.
+/// Registers `HKCU\Software\Classes\AppUserModelId\<APP_ID>` on Windows.
 fn register_aumid() {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
-    };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+        };
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let path = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
-    let name = wide("DisplayName");
-    let value = wide("YAScreenClipper");
-
-    unsafe {
-        let mut key = std::ptr::null_mut();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_WRITE,
-            std::ptr::null(),
-            &mut key,
-            std::ptr::null_mut(),
-        ) != ERROR_SUCCESS
-        {
-            log::warn!("[yascreenclipper] could not register toast AUMID");
-            return;
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
         }
-        let bytes = std::slice::from_raw_parts(
-            value.as_ptr() as *const u8,
-            value.len() * std::mem::size_of::<u16>(),
-        );
-        if RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, bytes.as_ptr(), bytes.len() as u32)
-            != ERROR_SUCCESS
-        {
-            log::warn!("[yascreenclipper] could not write toast display name");
+
+        let path = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
+        let name = wide("DisplayName");
+        let value = wide("YAScreenClipper");
+
+        unsafe {
+            let mut key = std::ptr::null_mut();
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            ) != ERROR_SUCCESS
+            {
+                log::warn!("[yascreenclipper] could not register toast AUMID");
+                return;
+            }
+            let bytes = std::slice::from_raw_parts(
+                value.as_ptr() as *const u8,
+                value.len() * std::mem::size_of::<u16>(),
+            );
+            if RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, bytes.as_ptr(), bytes.len() as u32)
+                != ERROR_SUCCESS
+            {
+                log::warn!("[yascreenclipper] could not write toast display name");
+            }
+            RegCloseKey(key);
         }
-        RegCloseKey(key);
     }
 }
 

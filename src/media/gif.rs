@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::recorder::{RecorderError, RResult, HNS_PER_SECOND};
+#[cfg(windows)]
+use super::recorder::HNS_PER_SECOND;
+use super::recorder::{RecorderError, RResult};
 
 /// Result of a completed GIF export (path/size are filled in by the command).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +294,7 @@ pub fn suggested_gif_path(source: &Path) -> PathBuf {
 //                        WINDOWS IMPLEMENTATION
 // ===========================================================================
 
+#[cfg(windows)]
 mod imp {
     use super::*;
     use windows::core::PCWSTR;
@@ -601,6 +604,100 @@ mod imp {
                 elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
             })
         }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::*;
+    use std::io::Write;
+
+    pub(super) fn export_gif(
+        source: &Path,
+        dest: &Path,
+        start: f32,
+        end: f32,
+        width: u32,
+        fps: u32,
+    ) -> RResult<GifStats> {
+        let t0 = std::time::Instant::now();
+        let targets = frame_timestamps(start, end, fps);
+        if targets.is_empty() {
+            return Err(RecorderError::Other("no frames in range".into()));
+        }
+        let delay = ((100.0 / fps as f32).round() as u16).max(2);
+        let mut frames: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+        for &t in targets.iter().take(600) {
+            let png = crate::media::library::extract_frame_png_bytes(source, t, width)?;
+            let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                .map_err(|e| RecorderError::Other(format!("decode png: {e}")))?
+                .to_rgb8();
+            let (w, h) = img.dimensions();
+            frames.push((img.into_raw(), w, h));
+        }
+        let Some((first_rgb, out_w, out_h)) = frames.first().cloned() else {
+            return Err(RecorderError::Other("no decodable frames".into()));
+        };
+        let mut first_rgba = Vec::with_capacity(first_rgb.len() / 3 * 4);
+        for px in first_rgb.chunks_exact(3) {
+            first_rgba.extend_from_slice(px);
+            first_rgba.push(255);
+        }
+        let global_nq = color_quant::NeuQuant::new(10, 256, &first_rgba);
+        let file = std::fs::File::create(dest).map_err(|e| RecorderError::Io(e.to_string()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        let mut encoder = gif::Encoder::new(
+            &mut writer,
+            out_w as u16,
+            out_h as u16,
+            &global_nq.color_map_rgb(),
+        )
+        .map_err(|e| RecorderError::Other(format!("gif header: {e}")))?;
+        encoder
+            .set_repeat(gif::Repeat::Infinite)
+            .map_err(|e| RecorderError::Other(format!("gif repeat: {e}")))?;
+
+        let mut written = 0u32;
+        for (rgb, w, h) in frames {
+            let resized = if w != out_w || h != out_h {
+                resize_bilinear_rgb(&rgb, w, h, out_w, out_h)
+            } else {
+                rgb
+            };
+            let nq = color_quant::NeuQuant::new(1, 256, &resized);
+            let palette = nq.color_map_rgb();
+            let mut rgba = Vec::with_capacity(resized.len() / 3 * 4);
+            for px in resized.chunks_exact(3) {
+                rgba.extend_from_slice(px);
+                rgba.push(255);
+            }
+            let indices: Vec<u8> = rgba
+                .chunks_exact(4)
+                .map(|px| nq.index_of(px) as u8)
+                .collect();
+            let mut gf = gif::Frame::from_palette_pixels(
+                out_w as u16,
+                out_h as u16,
+                indices,
+                palette,
+                None,
+            );
+            gf.delay = delay;
+            encoder
+                .write_frame(&gf)
+                .map_err(|e| RecorderError::Other(format!("gif frame: {e}")))?;
+            written += 1;
+        }
+        drop(encoder);
+        let _ = writer.flush();
+        Ok(GifStats {
+            frame_count: written,
+            width: out_w,
+            height: out_h,
+            fps_actual: 100.0 / delay as f32,
+            duration_seconds: written as f32 * delay as f32 / 100.0,
+            elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+        })
     }
 }
 

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::recorder::{RecorderError, RResult, HNS_PER_SECOND};
+#[cfg(windows)]
+use super::recorder::HNS_PER_SECOND;
+use super::recorder::{RecorderError, RResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrimResult {
@@ -130,6 +132,7 @@ pub fn suggested_trim_path(source: &Path) -> PathBuf {
 //                        WINDOWS IMPLEMENTATION
 // ===========================================================================
 
+#[cfg(windows)]
 mod imp {
     use super::*;
     use windows::core::PCWSTR;
@@ -469,6 +472,215 @@ mod imp {
                 / HNS_PER_SECOND as f32;
             Ok((duration, snapped))
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use crate::platform::macos;
+    use std::ffi::c_char;
+
+    pub(super) fn probe(path: &Path) -> RResult<ProbeResult> {
+        let cpath = macos::path_cstr(path).map_err(RecorderError::Other)?;
+        let mut dur = 0f32;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut fps = 0u32;
+        let mut has_audio = 0i32;
+        let mut err = [0 as c_char; 256];
+        let rc = unsafe {
+            macos::ysc_probe_mp4(
+                cpath.as_ptr(),
+                &mut dur,
+                &mut w,
+                &mut h,
+                &mut fps,
+                &mut has_audio,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(RecorderError::Other(macos::cstr_buf(&err)));
+        }
+        Ok(ProbeResult {
+            duration_seconds: dur,
+            width: w,
+            height: h,
+            fps,
+            has_audio: has_audio != 0,
+        })
+    }
+
+    pub(super) fn extract_frame_png(
+        path: &Path,
+        at_seconds: f32,
+        max_width: u32,
+    ) -> RResult<Vec<u8>> {
+        let cpath = macos::path_cstr(path).map_err(RecorderError::Other)?;
+        let mut buf: *mut u8 = std::ptr::null_mut();
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut err = [0 as c_char; 256];
+        let rc = unsafe {
+            macos::ysc_extract_frame_bgra(
+                cpath.as_ptr(),
+                at_seconds,
+                max_width,
+                &mut buf,
+                &mut w,
+                &mut h,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 || buf.is_null() {
+            return Err(RecorderError::Other(macos::cstr_buf(&err)));
+        }
+        let byte_len = (w as usize) * (h as usize) * 4;
+        let bgra = unsafe { std::slice::from_raw_parts(buf, byte_len).to_vec() };
+        unsafe { macos::ysc_free_buffer(buf) };
+
+        let mut rgba = Vec::with_capacity(byte_len);
+        for px in bgra.chunks_exact(4) {
+            rgba.push(px[2]);
+            rgba.push(px[1]);
+            rgba.push(px[0]);
+            rgba.push(255);
+        }
+        let mut out = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut out);
+        image::ImageEncoder::write_image(
+            encoder,
+            &rgba,
+            w,
+            h,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| RecorderError::Other(format!("png encode: {e}")))?;
+        Ok(out)
+    }
+
+    pub(super) fn trim(source: &Path, dest: &Path, start: f32, end: f32) -> RResult<(f32, f32)> {
+        let csrc = macos::path_cstr(source).map_err(RecorderError::Other)?;
+        let cdst = macos::path_cstr(dest).map_err(RecorderError::Other)?;
+        let mut dur = 0f32;
+        let mut snapped = start;
+        let mut err = [0 as c_char; 256];
+        let rc = unsafe {
+            macos::ysc_trim_mp4(
+                csrc.as_ptr(),
+                cdst.as_ptr(),
+                start,
+                end,
+                &mut dur,
+                &mut snapped,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(RecorderError::Other(macos::cstr_buf(&err)));
+        }
+        Ok((dur, snapped))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod imp {
+    use super::*;
+
+    pub(super) fn probe(path: &Path) -> RResult<ProbeResult> {
+        let out = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type,width,height,r_frame_rate",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .map_err(|e| RecorderError::Other(format!("ffprobe unavailable: {e}")))?;
+        if !out.status.success() {
+            return Err(RecorderError::Other(format!("ffprobe exited {}", out.status)));
+        }
+        let v: serde_json::Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| RecorderError::Other(e.to_string()))?;
+        let duration_seconds = v
+            .get("format")
+            .and_then(|f| f.get("duration"))
+            .and_then(|d| d.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+        let mut width = 0;
+        let mut height = 0;
+        let mut fps = 0;
+        let mut has_audio = false;
+        if let Some(streams) = v.get("streams").and_then(|s| s.as_array()) {
+            for s in streams {
+                match s.get("codec_type").and_then(|t| t.as_str()) {
+                    Some("video") if width == 0 => {
+                        width = s.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        height = s.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        if let Some(r) = s.get("r_frame_rate").and_then(|x| x.as_str()) {
+                            if let Some((n, d)) = r.split_once('/') {
+                                let n: f32 = n.parse().unwrap_or(0.0);
+                                let d: f32 = d.parse().unwrap_or(1.0).max(1.0);
+                                fps = (n / d).round() as u32;
+                            }
+                        }
+                    }
+                    Some("audio") => has_audio = true,
+                    _ => {}
+                }
+            }
+        }
+        Ok(ProbeResult {
+            duration_seconds,
+            width,
+            height,
+            fps,
+            has_audio,
+        })
+    }
+
+    pub(super) fn extract_frame_png(
+        path: &Path,
+        at_seconds: f32,
+        max_width: u32,
+    ) -> RResult<Vec<u8>> {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-ss", &format!("{at_seconds:.3}"), "-i"])
+            .arg(path)
+            .args(["-frames:v", "1"]);
+        if max_width > 0 {
+            cmd.args(["-vf", &format!("scale='min({max_width},iw)':-2")]);
+        }
+        let out = cmd
+            .args(["-f", "image2pipe", "-vcodec", "png", "-"])
+            .output()
+            .map_err(|e| RecorderError::Other(format!("ffmpeg unavailable: {e}")))?;
+        if !out.status.success() || out.stdout.is_empty() {
+            return Err(RecorderError::Other("ffmpeg frame extract failed".into()));
+        }
+        Ok(out.stdout)
+    }
+
+    pub(super) fn trim(source: &Path, dest: &Path, start: f32, end: f32) -> RResult<(f32, f32)> {
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-ss", &format!("{start:.3}"), "-to", &format!("{end:.3}"), "-i"])
+            .arg(source)
+            .args(["-c", "copy", "-movflags", "+faststart"])
+            .arg(dest)
+            .status()
+            .map_err(|e| RecorderError::Other(format!("ffmpeg unavailable: {e}")))?;
+        if !status.success() {
+            return Err(RecorderError::Other(format!("ffmpeg trim exited {status}")));
+        }
+        Ok((end - start, start))
     }
 }
 
