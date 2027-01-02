@@ -1,7 +1,7 @@
 name: CI
 
-# Gates every pull request (and every push to main) across Windows, macOS and
-# Linux: unit tests + clippy (which covers type/borrow checks for all targets).
+# Gates every pull request (and every push to main) on Windows:
+# unit tests + clippy (which covers type/borrow checks for all targets).
 
 on:
   pull_request:
@@ -20,18 +20,8 @@ env:
 
 jobs:
   check:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-          - name: macOS (Apple Silicon)
-            os: macos-latest
-          - name: Linux
-            os: ubuntu-latest
+    name: Windows
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,17 +37,7 @@ jobs:
           workspaces: . -> target
           shared-key: debug
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libgtk-3-dev libayatana-appindicator3-dev \
-            libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libwayland-dev libfontconfig1-dev libasound2-dev libxdo-dev
-
       - name: Locate fxc.exe
-        if: runner.os == 'Windows'
         uses: ./.github/actions/locate-fxc
 
       - name: Unit tests

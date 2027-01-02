@@ -1,7 +1,7 @@
 name: Release
 
-# Bumps the version, tests and builds release artifacts for Windows, macOS and
-# Linux in parallel, and publishes them only if every job succeeds.
+# Bumps the version, tests and builds the Windows release artifacts, and
+# publishes them only if every job succeeds.
 #
 # Run it from the Actions tab and pick what to bump.
 #
@@ -9,10 +9,6 @@ name: Release
 #   YAScreenClipper_<version>_x64-setup.exe    NSIS installer
 #   YAScreenClipper_<version>_x64_en-US.msi    WiX installer
 #   YAScreenClipper_v<version>_Portable.exe    Portable binary
-#
-# macOS and Linux ship as tarballs of the release binary:
-#   YAScreenClipper_v<version>_macOS_arm64.tar.gz
-#   YAScreenClipper_v<version>_Linux_x86_64.tar.gz
 #
 # `latest.json` is published alongside the artifacts for the in-app
 # "Check for updates" button in Settings.
@@ -101,19 +97,9 @@ jobs:
           if-no-files-found: error
 
   test:
-    name: Unit tests (${{ matrix.name }})
+    name: Unit tests
     needs: [prepare]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-          - name: macOS
-            os: macos-latest
-          - name: Linux
-            os: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -128,17 +114,7 @@ jobs:
           shared-key: debug
           save-if: false
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libgtk-3-dev libayatana-appindicator3-dev \
-            libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libwayland-dev libfontconfig1-dev libasound2-dev libxdo-dev
-
       - name: Locate fxc.exe
-        if: runner.os == 'Windows'
         uses: ./.github/actions/locate-fxc
 
       - name: Unit tests
@@ -213,101 +189,9 @@ jobs:
           path: artifacts/
           if-no-files-found: error
 
-  package-macos:
-    name: macOS package
-    needs: [prepare]
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download the version bump
-        uses: actions/download-artifact@v4
-        with:
-          name: version-bump
-
-      - name: Apply version bump
-        run: git apply version.patch
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: . -> target
-          shared-key: release
-
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Package tarball
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          mkdir -p artifacts
-          tar -czf "artifacts/YAScreenClipper_v${VERSION}_macOS_arm64.tar.gz" -C target/release yascreenclipper
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: yascreenclipper-${{ needs.prepare.outputs.version }}-macos
-          path: artifacts/
-          if-no-files-found: error
-
-  package-linux:
-    name: Linux package
-    needs: [prepare]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download the version bump
-        uses: actions/download-artifact@v4
-        with:
-          name: version-bump
-
-      - name: Apply version bump
-        run: git apply version.patch
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: . -> target
-          shared-key: release
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libgtk-3-dev libayatana-appindicator3-dev \
-            libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libwayland-dev libfontconfig1-dev libasound2-dev libxdo-dev
-
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Package tarball
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          mkdir -p artifacts
-          tar -czf "artifacts/YAScreenClipper_v${VERSION}_Linux_x86_64.tar.gz" -C target/release yascreenclipper
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: yascreenclipper-${{ needs.prepare.outputs.version }}-linux
-          path: artifacts/
-          if-no-files-found: error
-
   publish:
     name: Publish
-    needs: [prepare, test, package-windows, package-macos, package-linux]
+    needs: [prepare, test, package-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -320,11 +204,10 @@ jobs:
         with:
           name: version-bump
 
-      - name: Download build artifacts
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: yascreenclipper-*
-          merge-multiple: true
+          name: yascreenclipper-${{ needs.prepare.outputs.version }}-windows
           path: artifacts/
 
       - name: Commit and tag the version
@@ -351,18 +234,11 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: YAScreenClipper ${{ needs.prepare.outputs.version }}
           body: |
-            Cross-platform release for YAScreenClipper ${{ needs.prepare.outputs.version }}.
+            Windows release for YAScreenClipper ${{ needs.prepare.outputs.version }}.
 
-            **Windows**
             * **NSIS setup** (`-setup.exe`) — recommended, installs per-user and adds a Start-menu shortcut.
             * **MSI** (`_x64_en-US.msi`) — for managed/silent deployments.
             * **Portable** (`_Portable.exe`) — no installation, run it from anywhere.
-
-            **macOS (Apple Silicon)**
-            * `YAScreenClipper_v${{ needs.prepare.outputs.version }}_macOS_arm64.tar.gz` — uses ScreenCaptureKit + VideoToolbox + Metal UI (grant Screen Recording permission on first capture).
-
-            **Linux (x86_64)**
-            * `YAScreenClipper_v${{ needs.prepare.outputs.version }}_Linux_x86_64.tar.gz` — requires `ffmpeg` (`h264_vaapi`/`hevc_vaapi`, NVENC, or `libx264`/`libx265`) and X11 tools (`xrandr`, `xdotool`).
 
             See the changelog for what is in this release.
           draft: false
